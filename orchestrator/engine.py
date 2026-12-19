@@ -178,8 +178,30 @@ class OrchestrationEngine:
         self.store.upsert_node(rec)
         self.store.emit_event(run_id, "HITL_APPROVED", node_id, metadata={"approver": approver})
 
+    def _mark_interrupted(self, run_id: str, rec: NodeRecord, message: str, reason: str):
+        rec.status = NodeStatus.STALE
+        rec.last_error = message
+        self.store.upsert_node(rec)
+        self.store.emit_event(run_id, "NODE_INTERRUPTED", rec.node_id, metadata={"reason": reason})
+
+    def _recover_interrupted(self, run_id: str):
+        """Resets stages left RUNNING by a process that died mid-stage.
+
+        Nothing is RUNNING between invocations unless the previous process crashed or
+        was killed (only one process works on a run at a time). Such a stage's
+        staging was never promoted, so re-running it from scratch is safe.
+        """
+        for nid in self.stages:
+            rec = self.store.get_node(run_id, nid)
+            if rec.status == NodeStatus.RUNNING:
+                self._mark_interrupted(
+                    run_id, rec, "Interrupted while running (process stopped); re-run on resume",
+                    reason="left_running",
+                )
+
     async def run(self, run_id: str, artifacts: Dict[str, str]) -> str:
         self.store.create_run(run_id, list(self.stages.keys()))
+        self._recover_interrupted(run_id)
         self.propagate_upstream_drift(run_id, artifacts)
 
         while True:
@@ -346,6 +368,12 @@ class OrchestrationEngine:
         feedback: Optional[str] = None
         for attempt in range(1, spec.max_retries + 2):
             if self.store.is_safe_stopped(run_id):
+                # Don't leave the stage RUNNING: nothing would ever pick it up again.
+                # STALE makes it re-run (from attempt 1) when the run resumes.
+                self._mark_interrupted(
+                    run_id, rec, f"Interrupted by SAFE_STOP before attempt {attempt}; re-runs on resume",
+                    reason="safe_stop",
+                )
                 return
 
             rec.attempt = attempt
