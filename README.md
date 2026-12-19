@@ -1,0 +1,406 @@
+# Agentic SDLC Orchestrator
+
+Runs a software delivery workflow (requirements, then architecture, implementation, testing, documentation and release readiness) as a DAG of stages. Each stage is carried out by [Claude Code](https://claude.com/claude-code) running headlessly. The workflow is declared in YAML. The orchestrator stays deterministic around the agents: it decides what runs, what the agent may touch, what counts as done, and what happens when something goes wrong.
+
+What it provides:
+
+- **Declarative stages.** Each stage's agent role, prompt, allowed tools, dependencies and exit gates live in `workflows/sdlc.yaml`.
+- **Staged, all-or-nothing output.** Every attempt works in a private staging folder. Nothing in the run's workspace changes until the policy check and exit gate pass.
+- **Verifiable gates.** Gates check structure, run real commands such as compilers and test suites, and parse JSON, so they don't depend on what the agent says about its own work.
+- **Recovery.** Failed attempts are retried with the failure fed back to the agent. Changing an upstream output re-runs everything after it. An agent can stop the run and explain why. A kill switch halts everything.
+- **Human approval gates, lineage and an audit log**, all in SQLite.
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [The workflow DAG](#the-workflow-dag)
+- [How a stage runs](#how-a-stage-runs)
+- [Stage lifecycle](#stage-lifecycle)
+- [Failure modes, walked through](#failure-modes-walked-through)
+- [Workflow YAML reference](#workflow-yaml-reference)
+- [CLI reference](#cli-reference)
+- [On-disk layout and state](#on-disk-layout-and-state)
+- [Known limitations](#known-limitations)
+- [Code map](#code-map)
+
+---
+
+## Quick start
+
+Requirements: Python 3.9+ (developed on 3.13) and [uv](https://docs.astral.sh/uv/). Live runs also need the `claude` CLI, installed and signed in (tested with 2.1.353).
+
+Run every command from the repository root. Paths such as `.orchestrator/` and `workflows/sdlc.yaml` are relative to it.
+
+```bash
+uv sync                                   # installs PyYAML into .venv
+
+# Simulated end-to-end demo: no API calls. Shows retries, approval gates and
+# upstream changes re-running later stages.
+uv run python cli.py demo
+
+# A live run with real Claude Code agents. It pauses at each approval gate.
+uv run python cli.py run --live --run-id my-run \
+  --request "Build an idempotent webhook ingestion API in Python 3 ..."
+uv run python cli.py status  --run-id my-run
+uv run python cli.py approve --live --run-id my-run --node architecture --approver you@example.com
+```
+
+Without `--live`, stages are executed by `SimulatedClaudeExecutor`, which returns canned output for the stage IDs in `sdlc.yaml`.
+
+---
+
+## The workflow DAG
+
+`workflows/sdlc.yaml` defines six stages. Independent stages run in parallel (`testing` and `documentation`), and stages marked with an approval gate pause for a human.
+
+```mermaid
+flowchart LR
+    REQ[/"request.md<br/>run input"/]
+    requirements["requirements<br/>requirements.md"]
+    architecture{{"architecture<br/>architecture.md<br/>approval gate"}}
+    implementation["implementation<br/>src/ folder"]
+    testing["testing<br/>qa/ folder"]
+    documentation["documentation<br/>README.md"]
+    release{{"release_readiness<br/>release.json<br/>approval gate"}}
+
+    REQ --> requirements --> architecture --> implementation
+    implementation --> testing --> release
+    implementation --> documentation --> release
+    implementation -.->|"seed_from: read-only copy of src/ to test against"| testing
+
+    classDef gate fill:#fff3cd,stroke:#b58900,color:#000
+    class architecture,release gate
+```
+
+| Stage | Output | Exit gate (what "done" means) |
+|---|---|---|
+| `requirements` | `requirements.md` | At least 40 chars, and a line that *starts* with `FR-1` |
+| `architecture` | `architecture.md` | A `## Trade-offs` heading, then human approval |
+| `implementation` | `src/` (`**/*.py`) | `python -m compileall` succeeds on the staged folder |
+| `testing` | `qa/` (new tests and `test_report.txt`) | The full suite passes when **the orchestrator** runs it, with no expected failures |
+| `documentation` | `README.md` | At least 40 chars |
+| `release_readiness` | `release.json` | Parses as JSON with `"ready": true` (a boolean), then human approval |
+
+The run's request is not a stage. It is saved as `request.md` in the run workspace and given to every stage that has no dependencies.
+
+---
+
+## How a stage runs
+
+Each stage gets a private area at `<run>/.staging/<stage>/`:
+
+```
+.staging/testing/
+├── inputs/                  read-only snapshots of upstream outputs (the agent gets their paths)
+│   └── implementation/…
+└── work/                    the agent's working directory
+```
+
+```mermaid
+flowchart TD
+    A[Snapshot each input into inputs/, read-only] --> B[Reset work/ from this stage's last accepted output]
+    B --> C[Attempt N: copy seed_from files into work/, read-only]
+    C --> D["Run Claude Code in work/<br/>role, prompt, upstream file paths, --tools/--allowedTools"]
+    D --> E{Reply contains<br/>STAGE-BLOCKED?}
+    E -- yes --> F["Keep work/ in .blocked/STAGE/<br/>status FAILED, no retry"]
+    E -- no --> G{Read-only seeded<br/>files unchanged?}
+    G -- no --> R
+    G -- yes --> H["Collect output<br/>file stage: the reply text<br/>folder stage: files matching include"]
+    H --> I{Policy guard<br/>block_patterns}
+    I -- violation --> R
+    I -- ok --> J{Exit gate}
+    J -- fail --> R
+    J -- pass --> K["Promote output into the workspace<br/>COMPLETED, or AWAITING_APPROVAL"]
+    R{Attempts left?} -- "yes: retry with the<br/>failure as feedback" --> C
+    R -- no --> L["fallback_fn if set,<br/>else ROLLED_BACK"]
+    K --> Z[Delete .staging/STAGE/]
+    F --> Z
+    L --> Z
+```
+
+Key properties:
+
+- **Two kinds of artifact.**
+  - **File stages** (`artifact: x.md`): the agent's final reply *is* the file's contents.
+  - **Folder stages** (`artifact_dir: src`): the agent writes files with its tools, and the reply is only a summary, recorded in lineage.
+- **Promotion is the only write to the workspace.** A folder is built beside its target and swapped in with renames, so it is never half-written. A failed attempt never touches accepted output.
+- **Retries keep their work.** `work/` persists across attempts, so the agent fixes its previous files in place instead of starting over.
+- **Inputs are passed by path, not content.** The prompt lists each upstream file. The agent `Read`s what it needs from `inputs/`, which is granted with `--add-dir`. Snapshots are taken when the stage starts, so a stage sees exactly the version recorded in its lineage.
+- **Outputs are hashed for change detection.** A folder's output is turned into one canonical text: its files sorted by relative path, each with a path header. That text is hashed for lineage and change detection, scanned by the policy guard, and checked by the exit gate. Build by-products such as `__pycache__` and `*.pyc` are left out.
+
+---
+
+## Stage lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> RUNNING: dependencies COMPLETED
+    STALE --> RUNNING: dependencies COMPLETED
+
+    RUNNING --> COMPLETED: gates pass
+    RUNNING --> AWAITING_APPROVAL: gates pass, requires_hitl
+    AWAITING_APPROVAL --> COMPLETED: cli.py approve
+
+    RUNNING --> RUNNING: gate failed, retry with feedback
+    RUNNING --> FAILED: STAGE-BLOCKED, or entry gate failed
+    RUNNING --> ROLLED_BACK: retries exhausted
+    RUNNING --> STALE: interrupted by SAFE_STOP or a crash
+
+    COMPLETED --> STALE: upstream output changed, request changed, or cli.py rerun
+    AWAITING_APPROVAL --> STALE: upstream output changed, or cli.py rerun
+    FAILED --> STALE: upstream output changed, or cli.py rerun
+    ROLLED_BACK --> STALE: upstream output changed, or cli.py rerun
+```
+
+`run` returns one of these states:
+
+- `COMPLETED`: every stage is complete.
+- `AWAITING_APPROVAL`: nothing can run until someone approves a gate.
+- `BLOCKED_OR_FAILED`: nothing can run and no gate is waiting, because a stage is `FAILED` or `ROLLED_BACK`.
+- `HALTED`: SAFE_STOP was triggered.
+
+Upstream changes are checked whenever `run`, `approve` or `rerun` starts. Each accepted output is compared with what's on disk. If an output changed, every stage after it becomes `STALE`, including stages that previously failed, since their inputs are now different.
+
+---
+
+## Failure modes, walked through
+
+Each walkthrough covers what triggers the failure, what the engine does, the audit events recorded, and how to recover. Examples marked **(live)** come from the run `live-test-001`, which built the webhook service in the quick-start example.
+
+### 1. An exit gate fails, then a retry fixes it
+
+**Trigger:** the output doesn't meet the gate. For example, an architecture with no `## Trade-offs` section, or a `release.json` that isn't valid JSON.
+
+1. The gate returns `(False, reason)` and the engine raises `Exit gate failed: <reason>`.
+2. If attempts remain (`max_retries` + 1 in total), the engine records `NODE_RETRY` with the error and calls the agent again. The prompt then includes `PREVIOUS ATTEMPT FAILED VALIDATION: <reason>`. For folder stages, it also says the previous files are still there to fix.
+3. The next attempt passes and the stage completes.
+
+**Events:** `NODE_RETRY` → `NODE_COMPLETED` (or `HITL_CHECKPOINT_PAUSED`).
+**Demo:** step 1 of `cli.py demo` has `architecture` leave out its trade-offs on the first attempt, then pass on the retry.
+**Recovery:** automatic.
+
+### 2. Retries run out
+
+**Trigger:** every attempt fails, from the gate, the policy guard, a CLI error, or tampering (see #6).
+
+1. After the last attempt, the engine calls `fallback_fn` if the stage has one. That function's output is accepted as `COMPLETED`.
+2. Otherwise, the engine calls `rollback_fn` if one is set, marks the stage `ROLLED_BACK`, and records `NODE_ROLLBACK` with the last error.
+3. The workspace is unchanged, because failed attempts are never promoted. The staging folder is deleted.
+
+**Events:** `NODE_RETRY` × N → `NODE_ROLLBACK`.
+**Recovery:** fix the cause, such as the prompt, the gate or an upstream output, then either:
+- change an upstream output, so the stage becomes `STALE` and re-runs automatically; or
+- run `cli.py rerun --node <stage>`.
+
+### 3. The agent can't do the work, and blocks
+
+**Trigger:** the agent replies with a line `STAGE-BLOCKED: <reason>`. Every prompt tells the agent to do this instead of producing a placeholder when an input is missing or unusable. The `testing` prompt also tells it to do this when it finds a defect in the implementation.
+
+1. The engine stops at once with no retry, since retrying won't supply a missing input or fix upstream code.
+2. The agent's own working files are copied to `<run>/.blocked/<stage>/`, without the read-only upstream copies. That way, whoever fixes the problem has the agent's reproduction, such as the failing tests.
+3. The stage becomes `FAILED`. Its `last_error`, shown by `cli.py status`, holds the reason and where the files were kept.
+
+**(live)** Testing found defect QA-2: a `db_busy_timeout_ms` above 2³¹−1 is silently treated as 0 by SQLite, so writes under contention fail with 503. Its reason gave the file, line and steps to reproduce:
+
+```
+testing   FAILED   1
+  └─ Stage blocked: QA-2 (medium): Any `db_busy_timeout_ms` above 2147483647 ... passes config
+     validation, but SQLite silently uses 0 instead ... Location: webhook_ingest/config.py:61 ...
+```
+
+**Recovery:** fix the cause upstream and resume with `cli.py run`. If you fixed it by editing the upstream output by hand, the change is detected (#7) and the failed stage is retried automatically. The `.blocked/` folder is cleared once the stage passes.
+
+**Why this exists (live):** before this rule, the first live run gave `requirements` no request to analyze. Both `requirements` and `architecture` wrote polished "BLOCKED" placeholder documents, and both passed their text-matching gates. A placeholder that passes its gate is worse than a failure.
+
+### 4. The gate is fooled by the agent's report
+
+**Trigger:** a gate checks the agent's *description* of its work instead of the work itself.
+
+**(live)**, in three rounds:
+
+1. `testing` was a file stage whose gate looked for the text `PASSED`. The report said "88 of 88 passed", but the 39 tests the agent wrote lived only in staging and were deleted. `release_readiness` then signed off based on the report.
+2. After `testing` became a folder stage whose gate runs the tests, the agent marked a test that reproduced a real bug (QA-1) as `@unittest.expectedFailure`. `unittest` exits 0 on `OK (expected failures=1)`, so the gate passed. The release stage then approved "with known issues".
+3. The gate now forbids that output with `shell_check_forbid: ['expected failures=\d+']`. Known defects have to go through #3 instead.
+
+**The design rule this led to:** gates should check artifacts in ways the agent can't talk around. Compile the code, run the suite, parse the JSON, require a pattern at the start of a line. Don't search the agent's prose for a keyword.
+
+### 5. Policy violation
+
+**Trigger:** the output matches one of `workflow.global_policies.block_patterns`: an AWS access key, an `sk-…` API key, or `rm -rf /`. For folder stages, the check covers every file's contents.
+
+**Engine:** raises `PermissionError("Policy violation: <reason>")`, which counts as a failed attempt. The agent is retried with the reason as feedback, and the output is never promoted. If the violation keeps happening, the stage ends as in #2.
+
+### 6. The agent modifies read-only upstream files
+
+**Trigger:** a stage with `seed_from` (testing, which works on a copy of `src/`) changes or deletes one of the copies. For example, it "fixes" the implementation so its tests pass.
+
+**Engine:** the copies are made read-only and hashed before each attempt, and checked after it. Any difference fails the attempt with `Modified or deleted read-only files from ['implementation']: <paths>`. The next attempt starts from fresh copies. This guarantees that the tests ran against the exact code accepted upstream.
+
+### 7. An upstream output changes
+
+**Trigger:** someone edits an accepted output by hand, or a stage re-runs and produces different output.
+
+1. When `run`, `approve` or `rerun` starts, the engine compares each accepted output's hash with what's on disk. For a changed output, it records `UPSTREAM_DRIFT_DETECTED` and accepts the new hash as that output's version.
+2. It then walks the DAG and marks every later stage `STALE` (`NODE_MARKED_STALE`), including failed and rolled-back ones.
+3. Those stages re-run against the new version, and approval gates have to be approved again.
+
+**Demo:** step 3 of `cli.py demo` adds a requirement to `requirements.md`, and everything after it re-runs.
+**(live)** Hand-fixing QA-1 and QA-2 in `src/webhook_ingest/config.py` re-ran `testing`, `documentation` and `release_readiness`. The `FAILED` testing stage from #3 was included.
+
+### 8. The request changes
+
+**Trigger:** `cli.py run --request "<new text>"` on an existing run.
+
+**Engine:** the first stages recorded a hash of the request as their input. When it no longer matches, they become `STALE` (`REQUEST_CHANGED`), followed by everything after them.
+
+**(live)** Re-running `live-test-001` with the webhook request replaced the two "BLOCKED" placeholder documents described in #3.
+
+### 9. Claude Code itself fails
+
+**Trigger:** `claude` exits non-zero, or returns JSON with `"is_error": true`. Examples: an authentication problem, rate limiting, or a tool denied in headless mode.
+
+**Engine:** raises `RuntimeError("Claude CLI error: ...")`, which is retried like any other failed attempt (#1, then #2). The stderr text becomes the feedback.
+
+### 10. SAFE_STOP, or a crash, mid-run
+
+**Trigger:** `cli.py stop` creates `.orchestrator/SAFE_STOP`, which halts every run. The same result follows if the orchestrator process is killed.
+
+- The stop is checked before each batch of stages and before each attempt. A Claude call that is already running finishes, and the stage moves on to its policy check and gates as usual. `run` returns `HALTED` and records `SAFE_STOP_TRIGGERED`.
+- **If the stop lands between two attempts of a stage**, the stage is set to `STALE` instead of being left `RUNNING`. Its `last_error` explains why (`Interrupted by SAFE_STOP before attempt N`), and `NODE_INTERRUPTED` is recorded with reason `safe_stop`.
+- **If the process dies mid-stage** (a crash, Ctrl+C or `kill`), the stage is left `RUNNING`. The next `run`, `approve` or `rerun` resets any `RUNNING` stage to `STALE` before scheduling, and records `NODE_INTERRUPTED` with reason `left_running`. Nothing from the interrupted attempt was promoted, so re-running it from scratch is safe.
+
+**Recovery:** `cli.py stop --clear`, then a plain `cli.py run`. The interrupted stage re-runs from attempt 1, and its message is cleared when it passes. Both cases were confirmed with the simulator: `HALTED` then `COMPLETED`, and a left-over `RUNNING` stage re-run to `COMPLETED`.
+
+### 11. Waiting for a human
+
+**Trigger:** a stage with `requires_hitl: true` passes its gates.
+
+**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again.
+
+---
+
+## Workflow YAML reference
+
+```yaml
+workflow:
+  name: sdlc-full-lifecycle
+  global_policies:
+    block_patterns:                 # checked against every stage's output
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS Access Key detected"
+
+stages:
+  - id: testing                     # "request" is reserved
+    dependencies: [implementation]
+    artifact_dir: qa                # or  artifact: some_file.md   (exactly one)
+    include: ["**/*"]               # folder stages: which files count (default **/*)
+    seed_from: [implementation]     # folder stages: read-only copies of these dependencies
+    requires_hitl: false
+    max_retries: 2                  # attempts = max_retries + 1  (default 2)
+    agent:
+      role: "QA & Verification Engineer"        # --append-system-prompt
+      allowed_tools: ["Read", "Write", "Bash"]  # --tools and --allowedTools; empty = Claude defaults
+      prompt_template: |
+        ...
+    exit_gate: { ... }              # see below
+```
+
+Loading checks:
+- every stage sets exactly one of `artifact` or `artifact_dir`, and `artifact_dir` is a subfolder of the run workspace;
+- `seed_from` is only used on folder stages, and lists only stages that are also dependencies;
+- a stage with dependencies includes `Read` in a non-empty `allowed_tools`, since it couldn't open its inputs otherwise;
+- the DAG has no cycles or unknown dependencies.
+
+**Exit gate options**, checked in this order. The first failure becomes the retry feedback.
+
+| Option | Passes when |
+|---|---|
+| `min_length: N` | The output, stripped of surrounding whitespace, has at least N characters |
+| `must_contain: [s, ...]` | Each string appears somewhere in the output |
+| `must_match: [regex, ...]` | Each regex matches, in multiline mode, so `^` means start of line |
+| `json_fields: {path: value}` | The output parses as JSON, and each field equals the value with the same type. `a.b` reaches into nested objects |
+| `required_files: [path, ...]` | Each file exists in the staging folder |
+| `shell_check: "cmd"` | The command exits 0. It runs with the staging folder as its working directory |
+| `shell_check_forbid: [regex, ...]` | The `shell_check` output (stdout and stderr) matches none of these |
+
+Placeholders in `shell_check`:
+
+| Placeholder | Meaning |
+|---|---|
+| `{python}` | The orchestrator's interpreter, so the check doesn't depend on PATH |
+| `{artifact_dir}` | The staging folder |
+| `{artifact_full_path}` | For file stages, the candidate file written into the staging folder |
+
+---
+
+## CLI reference
+
+| Command | What it does |
+|---|---|
+| `run [--live] --run-id ID [--request TEXT \| --request-file PATH]` | Starts or resumes a run. A request is required on a run's first start; a new one re-runs the affected stages |
+| `approve [--live] --run-id ID --node STAGE --approver WHO` | Approves a stage waiting at a gate, then continues the run |
+| `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
+| `status --run-id ID` | Shows each stage's status, attempt count and output hash, plus the error for failed stages |
+| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover and end-to-end latency |
+| `stop [--clear]` | Sets or clears the global SAFE_STOP |
+| `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
+
+`run`, `approve`, `rerun` and `status` also accept `--workflow PATH` (default `workflows/sdlc.yaml`).
+
+---
+
+## On-disk layout and state
+
+Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
+
+```
+.orchestrator/
+├── state.db                       SQLite: run state, lineage, audit log
+├── SAFE_STOP                      present = all runs halt
+└── workspace/<run-id>/
+    ├── request.md                 the run's input
+    ├── requirements.md  architecture.md  README.md  release.json   (file stages)
+    ├── src/  qa/                  (folder stages)
+    ├── .staging/<stage>/          inputs/ + work/ while the stage runs; then deleted
+    └── .blocked/<stage>/          a blocked stage's working files, until it passes
+```
+
+| Table | Contents |
+|---|---|
+| `node_states` | Each stage's status, attempt count, input and output hashes, and last error |
+| `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, and the rationale. Live runs include the role, tools, cost, and the agent's summary for folder stages |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+
+For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
+
+---
+
+## Known limitations
+
+- **SAFE_STOP is global and checked between steps.** It doesn't interrupt a Claude call that's already running. The `runs.halted` column, which would stop a single run, is never set by the CLI.
+- **Hand edits are noticed only when a command starts.** Changes made while a run is in progress are picked up by the next `run`, `approve` or `rerun`.
+- **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
+- **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
+- **Some hooks are code-only.** `entry_gate`, `fallback_fn` and `rollback_fn` exist on `StageSpec`, but the YAML loader can't set them. In practice, `ROLLED_BACK` means "retries ran out". Nothing needs undoing, because failed attempts never reach the workspace.
+- **Metric caveats.**
+  - The mean time to recover only measures from `NODE_MARKED_STALE` to `NODE_COMPLETED`, so it includes time spent waiting for a human.
+  - Blocked and rolled-back stages aren't counted.
+  - Approvers are recorded in `audit_events`, not in `decision_lineage.approved_by`.
+- **One process per run.** There's no locking, so two CLI processes working on the same run will conflict. Recovery from crashes depends on this: a starting process treats any `RUNNING` stage as abandoned, which would be wrong if another process were still working on it.
+- **Prompt and simulator limits.** Upstream file lists are capped at 200 paths per dependency in the prompt. The simulator only knows the stage IDs in `sdlc.yaml`.
+
+---
+
+## Code map
+
+| File | Responsibility |
+|---|---|
+| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, attempts and retries, change detection, approvals, blocked stages, seeding and promotion |
+| `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs, the policy guard and the exit gates |
+| `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place |
+| `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, SAFE_STOP |
+| `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
+| `workflows/sdlc.yaml` | The SDLC workflow definition |
