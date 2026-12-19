@@ -1,0 +1,236 @@
+import hashlib
+import json
+import sqlite3
+import time
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+class NodeStatus(str, Enum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    STALE = "STALE"
+    ROLLED_BACK = "ROLLED_BACK"
+
+
+@dataclass
+class NodeRecord:
+    run_id: str
+    node_id: str
+    status: NodeStatus = NodeStatus.PENDING
+    attempt: int = 0
+    input_hash: Optional[str] = None
+    output_hash: Optional[str] = None
+    checkpoint_ref: Optional[str] = None  # e.g., git commit SHA
+    last_error: Optional[str] = None
+    updated_at: float = field(default_factory=time.time)
+
+
+class StateStore:
+    def __init__(self, db_path: str = ".orchestrator/state.db"):
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self):
+        with self.conn:
+            self.conn.executescript("""
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    halted INTEGER DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS node_states (
+                    run_id TEXT,
+                    node_id TEXT,
+                    status TEXT NOT NULL,
+                    attempt INTEGER DEFAULT 0,
+                    input_hash TEXT,
+                    output_hash TEXT,
+                    checkpoint_ref TEXT,
+                    last_error TEXT,
+                    updated_at REAL,
+                    PRIMARY KEY (run_id, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS decision_lineage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    prompt_hash TEXT NOT NULL,
+                    upstream_hashes TEXT NOT NULL,
+                    artifact_path TEXT,
+                    rationale TEXT,
+                    approved_by TEXT,
+                    timestamp REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    node_id TEXT,
+                    event_type TEXT NOT NULL,
+                    duration_ms REAL,
+                    metadata TEXT,
+                    timestamp REAL NOT NULL
+                );
+            """)
+
+    def create_run(self, run_id: str, node_ids: List[str]):
+        now = time.time()
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO runs (run_id, status, created_at) VALUES (?, ?, ?)",
+                (run_id, "RUNNING", now),
+            )
+            for nid in node_ids:
+                self.conn.execute(
+                    """INSERT OR IGNORE INTO node_states (run_id, node_id, status, updated_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (run_id, nid, NodeStatus.PENDING.value, now),
+                )
+
+    def get_node(self, run_id: str, node_id: str) -> NodeRecord:
+        row = self.conn.execute(
+            "SELECT * FROM node_states WHERE run_id = ? AND node_id = ?",
+            (run_id, node_id),
+        ).fetchone()
+        return NodeRecord(
+            run_id=row["run_id"],
+            node_id=row["node_id"],
+            status=NodeStatus(row["status"]),
+            attempt=row["attempt"],
+            input_hash=row["input_hash"],
+            output_hash=row["output_hash"],
+            checkpoint_ref=row["checkpoint_ref"],
+            last_error=row["last_error"],
+            updated_at=row["updated_at"],
+        )
+
+    def upsert_node(self, record: NodeRecord):
+        record.updated_at = time.time()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO node_states
+                   (run_id, node_id, status, attempt, input_hash, output_hash, checkpoint_ref, last_error, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(run_id, node_id) DO UPDATE SET
+                   status=excluded.status, attempt=excluded.attempt, input_hash=excluded.input_hash,
+                   output_hash=excluded.output_hash, checkpoint_ref=excluded.checkpoint_ref,
+                   last_error=excluded.last_error, updated_at=excluded.updated_at""",
+                (
+                    record.run_id,
+                    record.node_id,
+                    record.status.value,
+                    record.attempt,
+                    record.input_hash,
+                    record.output_hash,
+                    record.checkpoint_ref,
+                    record.last_error,
+                    record.updated_at,
+                ),
+            )
+
+    def log_lineage(
+        self,
+        run_id: str,
+        node_id: str,
+        attempt: int,
+        prompt_hash: str,
+        upstream_hashes: Dict[str, str],
+        artifact_path: str,
+        rationale: str,
+        approved_by: Optional[str] = None,
+    ):
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO decision_lineage
+                   (run_id, node_id, attempt, prompt_hash, upstream_hashes, artifact_path, rationale, approved_by, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    node_id,
+                    attempt,
+                    prompt_hash,
+                    json.dumps(upstream_hashes),
+                    artifact_path,
+                    rationale,
+                    approved_by,
+                    time.time(),
+                ),
+            )
+
+    def emit_event(
+        self,
+        run_id: str,
+        event_type: str,
+        node_id: Optional[str] = None,
+        duration_ms: Optional[float] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO audit_events (run_id, node_id, event_type, duration_ms, metadata, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    node_id,
+                    event_type,
+                    duration_ms,
+                    json.dumps(metadata or {}),
+                    time.time(),
+                ),
+            )
+
+    def is_safe_stopped(self, run_id: str) -> bool:
+        if Path(".orchestrator/SAFE_STOP").exists():
+            return True
+        row = self.conn.execute(
+            "SELECT halted FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return bool(row and row["halted"])
+
+    def compute_metrics(self, run_id: str) -> Dict[str, Any]:
+        events = self.conn.execute(
+            "SELECT * FROM audit_events WHERE run_id = ? ORDER BY timestamp ASC",
+            (run_id,),
+        ).fetchall()
+        nodes = self.conn.execute(
+            "SELECT * FROM node_states WHERE run_id = ?", (run_id,)
+        ).fetchall()
+
+        retries = sum(1 for e in events if e["event_type"] == "NODE_RETRY")
+        rollbacks = sum(1 for e in events if e["event_type"] == "NODE_ROLLBACK")
+        completed = sum(1 for n in nodes if n["status"] == NodeStatus.COMPLETED.value)
+
+        # Calculate MTTR from FAILED/STALE timestamps to next COMPLETED timestamp per node
+        failure_times: Dict[str, float] = {}
+        recovery_durations: List[float] = []
+        for e in events:
+            nid = e["node_id"]
+            if e["event_type"] in ("NODE_FAILED", "NODE_MARKED_STALE") and nid not in failure_times:
+                failure_times[nid] = e["timestamp"]
+            elif e["event_type"] == "NODE_COMPLETED" and nid in failure_times:
+                recovery_durations.append(e["timestamp"] - failure_times.pop(nid))
+
+        e2e_latency = (events[-1]["timestamp"] - events[0]["timestamp"]) if len(events) >= 2 else 0.0
+        return {
+            "run_id": run_id,
+            "stage_success_rate": round(completed / len(nodes), 3) if nodes else 0.0,
+            "retry_count": retries,
+            "rollback_count": rollbacks,
+            "mttr_seconds": round(sum(recovery_durations) / len(recovery_durations), 2)
+            if recovery_durations
+            else 0.0,
+            "end_to_end_latency_seconds": round(e2e_latency, 2),
+        }
+
+
+def hash_content(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]

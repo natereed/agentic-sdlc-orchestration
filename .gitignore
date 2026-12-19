@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# IDE
+.idea/
+
+# Orchestrator runtime state: SQLite state DBs, run workspaces, staging folders
+.orchestrator/

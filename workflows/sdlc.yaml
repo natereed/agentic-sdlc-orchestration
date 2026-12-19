@@ -1,0 +1,117 @@
+workflow:
+  name: sdlc-full-lifecycle
+  version: "1.0"
+  global_policies:
+    block_patterns:
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS Access Key detected"
+      - pattern: 'sk-[a-zA-Z0-9]{20,}'
+        reason: "Hardcoded API secret key detected"
+      - pattern: 'rm\s+-rf\s+/'
+        reason: "Destructive filesystem command detected"
+
+stages:
+  - id: requirements
+    dependencies: []
+    artifact: requirements.md
+    requires_hitl: false
+    max_retries: 1
+    agent:
+      role: "Product Requirements Analyst"
+      allowed_tools: ["Read", "Write"]
+      prompt_template: |
+        Analyze the user request in request.md and produce structured functional requirements.
+        Write each as a list item starting with its ID, e.g. "- FR-1: ...".
+    exit_gate:
+      min_length: 40
+      # FR-1 must start a requirement line; a sentence merely mentioning it doesn't count.
+      must_match: ['^\W*FR-1\b']
+
+  - id: architecture
+    dependencies: [requirements]
+    artifact: architecture.md
+    requires_hitl: true
+    max_retries: 2
+    agent:
+      role: "Principal Systems Architect"
+      allowed_tools: ["Read", "Write"]
+      prompt_template: |
+        Design the system architecture based on upstream requirements.
+        You MUST include a '## Trade-offs' section explaining key architectural decisions.
+    exit_gate:
+      min_length: 60
+      must_match: ['^##\s+Trade-offs']
+
+  - id: implementation
+    dependencies: [architecture]
+    # Folder artifact: the agent writes files with its tools in a staging folder,
+    # which is promoted to <run workspace>/src/ only after the gates pass.
+    artifact_dir: src
+    include: ["**/*.py"]
+    requires_hitl: false
+    max_retries: 2
+    agent:
+      role: "Senior Software Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash"]
+      prompt_template: |
+        Implement clean, modular code strictly adhering to the approved architecture.
+    exit_gate:
+      min_length: 30
+      # Runs with the staging folder as its working directory.
+      shell_check: "{python} -m compileall -q {artifact_dir}"
+
+  - id: testing
+    dependencies: [implementation]
+    # The working folder starts with a read-only copy of the implementation's src/.
+    # Only the files this stage adds (its tests and report) are kept, in qa/.
+    artifact_dir: qa
+    seed_from: [implementation]
+    requires_hitl: false
+    max_retries: 2
+    agent:
+      role: "QA & Verification Engineer"
+      allowed_tools: ["Read", "Write", "Bash"]
+      prompt_template: |
+        The implementation and its existing tests are in your working folder, read-only:
+        do not change them. Add unit and contract tests as new files under tests/, named
+        test_qa_*.py. Run the whole suite with `python -m unittest discover -s tests -t .`
+        and write test_report.txt summarizing what you tested and the results.
+        Never use @unittest.expectedFailure or skips to make the suite pass. If you find a
+        defect in the implementation, reply with STAGE-BLOCKED: followed by the defect, its
+        location (file:line) and how to reproduce it, so it goes back for a fix.
+    exit_gate:
+      required_files: ["test_report.txt"]
+      # The deciding check: the orchestrator runs the full suite itself (implementation
+      # tests plus the new QA tests) against the exact code accepted upstream.
+      shell_check: "{python} -m unittest discover -s tests -t ."
+      # unittest exits 0 on "OK (expected failures=N)": a known defect would pass.
+      shell_check_forbid: ['expected failures=\d+']
+
+  - id: documentation
+    dependencies: [implementation]
+    artifact: README.md
+    requires_hitl: false
+    max_retries: 1
+    agent:
+      role: "Technical Writer"
+      allowed_tools: ["Read", "Write"]
+      prompt_template: |
+        Generate clear API and operational documentation matching the implementation.
+    exit_gate:
+      min_length: 40
+
+  - id: release_readiness
+    dependencies: [testing, documentation]
+    artifact: release.json
+    requires_hitl: true
+    max_retries: 1
+    agent:
+      role: "Release Governance Lead"
+      allowed_tools: ["Read", "Write"]
+      prompt_template: |
+        Verify test reports and documentation are complete and output a JSON release sign-off.
+    exit_gate:
+      # Parsed, not text-matched: '"ready":true' or a different key order still passes,
+      # and "ready" must be the boolean true, not the string "true".
+      json_fields:
+        ready: true

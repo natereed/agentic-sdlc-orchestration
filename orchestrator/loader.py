@@ -1,0 +1,148 @@
+import json
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+import yaml
+
+from .engine import StageSpec
+
+
+def load_workflow_from_yaml(
+    yaml_path: str, workspace_dir: Path
+) -> tuple[List[StageSpec], Dict[str, dict], Callable[[str, str], tuple[bool, str]]]:
+    """Parses a declarative YAML workflow into StageSpecs, agent configs, and a policy guard."""
+    raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+
+    # 1. Compile global policy guardrails from YAML
+    block_rules = raw.get("workflow", {}).get("global_policies", {}).get("block_patterns", [])
+
+    def yaml_policy_guard(node_id: str, output: str) -> tuple[bool, str]:
+        for rule in block_rules:
+            if re.search(rule["pattern"], output):
+                return False, rule["reason"]
+        return True, "OK"
+
+    # 2. Build StageSpecs + declarative exit gates
+    stages: List[StageSpec] = []
+    agent_configs: Dict[str, dict] = {}
+
+    for item in raw.get("stages", []):
+        nid = item["id"]
+        artifact_file = item.get("artifact")
+        artifact_dir = item.get("artifact_dir")
+        if bool(artifact_file) == bool(artifact_dir):
+            raise ValueError(f"Stage '{nid}' must set exactly one of 'artifact' or 'artifact_dir'")
+        if artifact_dir:
+            artifact_dir = str(artifact_dir).strip("/")
+            if artifact_dir in ("", ".") or Path(artifact_dir).is_absolute() or ".." in Path(artifact_dir).parts:
+                raise ValueError(f"Stage '{nid}': artifact_dir must be a subfolder of the run workspace")
+        include = item.get("include", ["**/*"])
+        seed_from = item.get("seed_from", [])
+        if seed_from and not artifact_dir:
+            raise ValueError(f"Stage '{nid}': seed_from requires an artifact_dir stage")
+        unknown = [d for d in seed_from if d not in item.get("dependencies", [])]
+        if unknown:
+            raise ValueError(f"Stage '{nid}': seed_from {unknown} must also be listed in dependencies")
+        gate_cfg = item.get("exit_gate", {})
+        agent_configs[nid] = item.get("agent", {})
+        # Upstream artifacts are passed as file paths, so a stage with dependencies
+        # must be able to read them. (An empty list means Claude's default tools.)
+        tools = agent_configs[nid].get("allowed_tools", [])
+        if item.get("dependencies") and tools and "Read" not in tools:
+            raise ValueError(
+                f"Stage '{nid}' has dependencies but its allowed_tools lack 'Read', "
+                f"so it couldn't open its upstream files"
+            )
+
+        def make_exit_gate(cfg: dict, file_rel: Optional[str]):
+            def _gate(node_id: str, output: str, staging_dir: Path) -> tuple[bool, str]:
+                min_len = cfg.get("min_length", 0)
+                if len(output.strip()) < min_len:
+                    return False, f"Output length {len(output.strip())} < required {min_len}"
+
+                for token in cfg.get("must_contain", []):
+                    if token not in output:
+                        return False, f"Missing required marker: '{token}'"
+
+                # Regexes, matched per line, for checks substring matching can't express
+                # (e.g. FR-1 must start a requirement line, not appear in a sentence).
+                for pattern in cfg.get("must_match", []):
+                    if not re.search(pattern, output, re.MULTILINE):
+                        return False, f"No line matches required pattern: {pattern}"
+
+                # Structured check for JSON artifacts: parse, then compare fields
+                # ("a.b" reaches nested objects). Immune to spacing and key order.
+                expected_fields = cfg.get("json_fields")
+                if expected_fields:
+                    try:
+                        doc = json.loads(output)
+                    except json.JSONDecodeError as err:
+                        return False, f"Output is not valid JSON ({err}); reply with only the JSON document"
+                    for path, want in expected_fields.items():
+                        value = doc
+                        for key in path.split("."):
+                            if not isinstance(value, dict) or key not in value:
+                                return False, f"JSON field '{path}' is missing"
+                            value = value[key]
+                        if value != want or type(value) is not type(want):
+                            return False, f"JSON field '{path}' is {json.dumps(value)}, expected {json.dumps(want)}"
+
+                for rel in cfg.get("required_files", []):
+                    if not (staging_dir / rel).is_file():
+                        return False, f"Required file '{rel}' was not written"
+
+                shell_cmd = cfg.get("shell_check")
+                if shell_cmd:
+                    # Gates run against the staging folder, before anything is promoted.
+                    # For a single-file stage, the candidate reply is written there first.
+                    if file_rel:
+                        candidate = staging_dir / file_rel
+                        candidate.parent.mkdir(parents=True, exist_ok=True)
+                        candidate.write_text(output, encoding="utf-8")
+                    else:
+                        candidate = staging_dir
+                    cmd = shell_cmd.format(
+                        artifact_full_path=shlex.quote(str(candidate)),
+                        artifact_dir=shlex.quote(str(staging_dir)),
+                        # The orchestrator's own interpreter, so checks don't depend on PATH.
+                        python=shlex.quote(sys.executable),
+                    )
+                    proc = subprocess.run(
+                        cmd, shell=True, cwd=staging_dir, capture_output=True, text=True
+                    )
+                    if proc.returncode != 0:
+                        return False, f"Shell check failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                    # A zero exit isn't always a clean pass (e.g. unittest exits 0 with
+                    # "OK (expected failures=1)"), so output can be checked too.
+                    check_output = f"{proc.stdout}\n{proc.stderr}"
+                    for pattern in cfg.get("shell_check_forbid", []):
+                        hit = re.search(pattern, check_output, re.MULTILINE)
+                        if hit:
+                            tail = check_output.strip().splitlines()[-1] if check_output.strip() else ""
+                            return False, (
+                                f"Shell check output matched forbidden pattern {pattern!r} "
+                                f"('{hit.group(0)}'; last line: {tail})"
+                            )
+
+                return True, "Passed"
+
+            return _gate
+
+        stages.append(
+            StageSpec(
+                node_id=nid,
+                dependencies=item.get("dependencies", []),
+                artifact_path=artifact_file or "",
+                artifact_dir=artifact_dir,
+                include=include,
+                seed_from=seed_from,
+                requires_hitl=item.get("requires_hitl", False),
+                max_retries=item.get("max_retries", 2),
+                exit_gate=make_exit_gate(gate_cfg, artifact_file) if gate_cfg else None,
+            )
+        )
+
+    return stages, agent_configs, yaml_policy_guard
