@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Set
-from .forge import APPROVED, CHANGES_REQUESTED, CLOSED, MERGED, Forge, MergeConflict, PRStatus, Review
+from .forge import APPROVED, CHANGES_REQUESTED, CLOSED, MERGED, Forge, MergeBlocked, MergeConflict, PRStatus, Review
 from .gitrepo import ORCHESTRATOR_EMAIL, ORCHESTRATOR_NAME, Commit, GitError, RunRepo
 from .state import NodeRecord, NodeStatus, StagePR, StateStore, hash_content
 from .workspace import (
@@ -938,6 +938,14 @@ class OrchestrationEngine:
                 continue
             try:
                 self.forge.merge(pr.number, f"Merge PR #{pr.number}: {nid} for run {run_id}", nid)
+            except MergeBlocked as err:
+                # Approved but not mergeable yet: leave the PR open and retry next round.
+                error = f"PR #{pr.number} is approved but could not be merged yet: {err}"
+                if rec.last_error != error:
+                    rec.last_error = error
+                    self.store.upsert_node(rec)
+                    self.store.emit_event(run_id, "PR_MERGE_BLOCKED", nid, metadata={"number": pr.number, "error": str(err)})
+                continue
             except MergeConflict as err:
                 base = self.repo.current_branch()
                 self.forge.close(pr.number, f"Superseded: {err}. The stage is re-running on the current {base}.")

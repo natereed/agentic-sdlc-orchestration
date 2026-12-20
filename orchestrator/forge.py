@@ -12,6 +12,7 @@ Two forges implement the same interface:
 import json
 import sqlite3
 import subprocess
+import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,7 +60,12 @@ class PRRef:
 
 
 class MergeConflict(RuntimeError):
-    pass
+    """The PR's branch conflicts with the base branch: the stage must re-run on the new base."""
+
+
+class MergeBlocked(RuntimeError):
+    """The forge refused the merge for another reason (branch protection, a required
+    check, a transient error). The PR stays open and the merge is retried next round."""
 
 
 class Forge(Protocol):
@@ -86,7 +92,11 @@ class Forge(Protocol):
     def status(self, number: int) -> PRStatus: ...
 
     def merge(self, number: int, message: str, stage: str) -> str:
-        """Merges the PR; returns the merge commit. Raises MergeConflict if it can't."""
+        """Merges the PR; returns the merge commit.
+
+        Raises MergeConflict if the branch conflicts with the base, MergeBlocked if
+        the merge was refused for any other reason.
+        """
 
     def close(self, number: int, comment: str) -> None: ...
 
@@ -381,14 +391,30 @@ class GitHubForge:
         return PRStatus(pr["state"], pr.get("headRefOid"), merge_sha, reviews, merged_by)
 
     def merge(self, number: int, message: str, stage: str) -> str:
-        try:
-            self._gh("pr", "merge", str(number), "--merge", "--subject", message.splitlines()[0])
-        except RuntimeError as err:
-            raise MergeConflict(str(err)) from err
+        for attempt in range(2):
+            try:
+                self._gh("pr", "merge", str(number), "--merge", "--subject", message.splitlines()[0])
+                break
+            except RuntimeError as err:
+                # Only a real conflict means the stage must re-run. GitHub also refuses
+                # merges for branch protection, pending checks, and races such as
+                # "Base branch was modified" right after a push; those keep the PR.
+                if self._mergeable(number) == "CONFLICTING":
+                    raise MergeConflict(str(err)) from err
+                if attempt == 1:
+                    raise MergeBlocked(str(err)) from err
+                time.sleep(3)
         status = self.status(number)
         if status.state != MERGED or not status.merge_sha:
-            raise MergeConflict(f"PR #{number} did not merge (state {status.state})")
+            raise MergeBlocked(f"PR #{number} did not merge (state {status.state})")
         return status.merge_sha
+
+    def _mergeable(self, number: int) -> str:
+        """MERGEABLE, CONFLICTING, or UNKNOWN (GitHub hasn't computed it yet)."""
+        try:
+            return json.loads(self._gh("pr", "view", str(number), "--json", "mergeable"))["mergeable"]
+        except (RuntimeError, ValueError, KeyError):
+            return "UNKNOWN"
 
     def close(self, number: int, comment: str) -> None:
         args = ["pr", "close", str(number)]

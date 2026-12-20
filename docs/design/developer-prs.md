@@ -175,9 +175,20 @@ commit, so agent code goes through the same review as a developer's.
   branch protection on the base branch is the practical control meanwhile.
 - **External CI as a merge condition** beyond what the forge enforces. `gh pr
   merge` respects branch protection, so required checks there do apply.
-- **A test against GitHub itself.** `GitHubForge`'s git operations are tested
-  against a real local remote; `gh` is replaced by a stand-in returning
-  GitHub-shaped JSON.
+- **A separate orchestrator account on GitHub.** The forge uses whatever
+  account `gh` is logged in as. GitHub refuses approve and request-changes
+  reviews from a PR's author, so the orchestrator needs its own bot user or
+  GitHub App token; with a shared account, reviewers can only comment, push
+  fixups, merge or close. The live test against a private repository found
+  this; everything else it exercised worked (statuses, review and inline-comment
+  parsing, fixups, a person merging, a closed PR, direct pushes to the base,
+  reopening a PR on a reused branch). Approval and change requests are tested
+  against a stand-in `gh` only.
+
+The live test also found that GitHub refuses merges for reasons other than
+conflicts, including a transient "Base branch was modified" just after a push.
+Those now leave the PR open (`PR_MERGE_BLOCKED`) and are retried; only a refusal
+while GitHub reports the PR as `CONFLICTING` supersedes it.
 
 ## Case 3: a developer is the executor for a stage (proposed)
 
@@ -198,6 +209,6 @@ the QA-1/QA-2 loop from `live-test-001` with no manual steps.
 
 1. Case 1 — fixes the audit gap and the overwrite hazard; no external services. Done.
 2. Case 2 — replaces promote and approve with the forge for opted-in stages. Done,
-   except a verified bot identity.
+   except a verified bot identity and a separate orchestrator account on GitHub.
 3. Case 3 — when a stage genuinely needs a person; the STAGE-BLOCKED → issue
    hybrid can come first, as it reuses case 1.

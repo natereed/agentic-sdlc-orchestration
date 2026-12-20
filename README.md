@@ -330,6 +330,7 @@ uv run python cli.py history --run-id <run-id> --node implementation
 | Merges it on the forge themselves | Same as approval; the merger is recorded as approver |
 
 - **The PR can't merge** (the base branch changed the same files): the PR is closed as superseded (`PR_MERGE_CONFLICT`), and the stage re-runs from the current base into a new PR.
+- **The forge refuses the merge for another reason** (a required check is pending, branch protection, GitHub's transient "Base branch was modified"): the PR stays open, `PR_MERGE_BLOCKED` is recorded, and the merge is retried on later rounds.
 - **A re-run produces exactly what's already on the base branch:** no PR is opened, and the stage completes (`PR_SKIPPED`). Re-approving unchanged code would be noise.
 
 ```bash
@@ -382,6 +383,8 @@ Loading checks:
 - `review` is `pr` or absent, and `workflow.review.forge` is `local` or `github`.
 
 **GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
+
+Run the orchestrator's `gh` as its own account (a bot user or GitHub App token), not a reviewer's. GitHub doesn't let a PR's author approve it or request changes on it, so if the orchestrator opens PRs as you, you can only comment, push fixups, or merge or close the PR yourself.
 
 **Exit gate options**, checked in this order. The first failure becomes the retry feedback.
 
@@ -447,7 +450,7 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 | `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale |
 | `stage_prs` | Each `review: pr` stage's current PR: number, URL, branch, base and head commits, state, review rounds, and review feedback waiting for the next revision |
 | `local_prs`, `local_pr_activity` | The local forge: PRs, and their reviews, comments and checks |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -459,7 +462,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **Developer changes are checked between rounds, not continuously.** A commit made while a round runs is caught at promotion for the stage that owns the artifact (#13), and at the next round for everything else.
 - **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. On GitHub, branch protection on the base branch (PRs required) limits who can land such commits; verifying the orchestrator's identity (signed or bot-authored commits) isn't built.
 - **Reviews are polled, not pushed.** The engine reads PRs when a command starts and between rounds; a review arriving later is acted on by the next `run`, `approve`, `rerun` or `pr review`. There's no webhook listener.
-- **The GitHub forge hasn't run against GitHub.** Its git side (pushes, fetching reviewer fixups, pulling merges, joining diverged branches) is tested against a real local remote, with `gh` replaced by a stand-in that returns GitHub-shaped JSON. The `gh` commands and JSON fields are as documented by GitHub, but untested here.
+- **The GitHub forge is tested against GitHub with one account.** A run against a private GitHub repository opened, closed and merged real PRs: commit statuses, review and inline-comment parsing, a reviewer's fixup, a merge by a person, a closed PR, a direct push to `main`, and reopening a PR on a reused branch all worked. Approve and request-changes reviews weren't possible there (GitHub refuses them from the PR's author), so those paths are tested against a stand-in `gh` only, as are conflicts and refused merges.
 - **`request.md` is committed by the orchestrator** when the CLI saves it, so a hand edit to it is attributed to the orchestrator.
 - **The local forge has no remote.** With `forge: local`, getting a change from elsewhere into a run workspace (`git pull`) is left to you; with `forge: github` the engine pulls.
 - **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
