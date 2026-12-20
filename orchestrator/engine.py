@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Set
+from .gitrepo import ORCHESTRATOR_EMAIL, ORCHESTRATOR_NAME, Commit, RunRepo
 from .state import NodeRecord, NodeStatus, StateStore, hash_content
 from .workspace import (
     BLOCKED_DIRNAME,
@@ -55,6 +56,16 @@ REQUEST_FILENAME = "request.md"
 BLOCKED_RE = re.compile(r"^STAGE-BLOCKED:\s*(.+)$", re.MULTILINE)
 
 
+class UncommittedChanges(RuntimeError):
+    """Artifacts were changed without a commit, so the change has no author on record."""
+
+    def __init__(self, workspace_dir: Path, paths: List[str]):
+        self.workspace_dir = workspace_dir
+        self.paths = paths
+        shown = ", ".join(paths[:10]) + (" ..." if len(paths) > 10 else "")
+        super().__init__(f"Uncommitted changes to artifacts in {workspace_dir}: {shown}")
+
+
 @dataclass
 class UpstreamArtifact:
     """A dependency's output, handed to the agent as file paths rather than contents."""
@@ -87,6 +98,8 @@ class OrchestrationEngine:
         self.executor = executor
         self.policy_guard = policy_guard
         self.workspace_dir = Path(workspace_dir)
+        # Every accepted output is a commit; other commits are developers' changes.
+        self.repo = RunRepo(self.workspace_dir)
         self._validate_dag()
 
     def _validate_dag(self):
@@ -110,6 +123,76 @@ class OrchestrationEngine:
 
         for nid in self.stages:
             dfs(nid)
+
+    def load_artifacts(self) -> Dict[str, str]:
+        """The run's request and each stage's current output, read from the workspace.
+
+        Folder outputs are bundled into one text, the form used for hashing and gates.
+        """
+        artifacts: Dict[str, str] = {}
+        request_path = self.workspace_dir / REQUEST_FILENAME
+        if request_path.exists():
+            artifacts[REQUEST_ID] = request_path.read_text(encoding="utf-8")
+        for nid, spec in self.stages.items():
+            if spec.artifact_dir:
+                bundle = bundle_dir(self.workspace_dir / spec.artifact_dir, spec.include)
+                if bundle:
+                    artifacts[nid] = bundle
+                continue
+            path = self.workspace_dir / spec.artifact_path
+            if path.exists():
+                artifacts[nid] = path.read_text(encoding="utf-8")
+        return artifacts
+
+    def _sync_external_changes(self, run_id: str, artifacts: Dict[str, str]) -> bool:
+        """Records developers' commits to artifacts since the orchestrator last saw them.
+
+        Raises UncommittedChanges if an artifact has edits nobody committed: they
+        can't be attributed. Returns True if commits were found, after reloading
+        artifacts (in place) so drift detection sees the new versions.
+        """
+        uncommitted = self.repo.dirty(spec.artifact_ref for spec in self.stages.values())
+        if uncommitted:
+            self.store.emit_event(run_id, "UNCOMMITTED_CHANGES", metadata={"paths": uncommitted})
+            raise UncommittedChanges(self.workspace_dir, uncommitted)
+
+        found = False
+        for nid, spec in self.stages.items():
+            rec = self.store.get_node(run_id, nid)
+            commits = self.repo.external_commits(rec.checkpoint_ref, [spec.artifact_ref])
+            if not commits:
+                continue
+            found = True
+            for commit in commits:
+                self._record_external_change(run_id, spec, commit)
+            # Report each commit once: the stage's accepted version is now the developer's.
+            rec.checkpoint_ref = commits[-1].sha
+            self.store.upsert_node(rec)
+        if found:
+            fresh = self.load_artifacts()
+            artifacts.clear()
+            artifacts.update(fresh)
+        return found
+
+    def _record_external_change(self, run_id: str, spec: StageSpec, commit: Commit):
+        self.store.emit_event(run_id, "EXTERNAL_CHANGE", spec.node_id, metadata=commit.to_dict())
+        self.store.log_lineage(
+            run_id=run_id,
+            node_id=spec.node_id,
+            attempt=0,  # not an agent attempt
+            prompt_hash="external",
+            upstream_hashes={},
+            artifact_path=spec.artifact_ref,
+            rationale=commit.subject,
+            commit_sha=commit.sha,
+            author=commit.author,
+        )
+
+    def _commit_request(self, run_id: str):
+        """The CLI writes request.md; commit it so the request's history is in the repo too."""
+        if self.repo.dirty([REQUEST_FILENAME]):
+            sha = self.repo.commit([REQUEST_FILENAME], "Update the run's request", run_id, REQUEST_ID)
+            self.store.emit_event(run_id, "REQUEST_COMMITTED", metadata={"commit": sha})
 
     def propagate_upstream_drift(self, run_id: str, current_artifacts: Dict[str, str]):
         """Dynamic re-planning: marks downstream nodes STALE if upstream artifact hashes changed."""
@@ -176,7 +259,11 @@ class OrchestrationEngine:
             raise RuntimeError(f"Node '{node_id}' is in state {rec.status}, not AWAITING_APPROVAL")
         rec.status = NodeStatus.COMPLETED
         self.store.upsert_node(rec)
-        self.store.emit_event(run_id, "HITL_APPROVED", node_id, metadata={"approver": approver})
+        # Name the exact version approved: a developer may have committed to it since.
+        self.store.emit_event(
+            run_id, "HITL_APPROVED", node_id,
+            metadata={"approver": approver, "commit": rec.checkpoint_ref},
+        )
 
     def _mark_interrupted(self, run_id: str, rec: NodeRecord, message: str, reason: str):
         rec.status = NodeStatus.STALE
@@ -199,15 +286,29 @@ class OrchestrationEngine:
                     reason="left_running",
                 )
 
-    async def run(self, run_id: str, artifacts: Dict[str, str]) -> str:
+    async def run(self, run_id: str, artifacts: Optional[Dict[str, str]] = None) -> str:
+        """Runs every stage that's ready until the workflow completes or can't go on.
+
+        artifacts defaults to the workspace's contents and is updated in place as
+        stages finish. Raises UncommittedChanges if an artifact has uncommitted edits.
+        """
+        if artifacts is None:
+            artifacts = self.load_artifacts()
         self.store.create_run(run_id, list(self.stages.keys()))
+        self.repo.ensure(run_id)
+        self._commit_request(run_id)
         self._recover_interrupted(run_id)
+        self._sync_external_changes(run_id, artifacts)
         self.propagate_upstream_drift(run_id, artifacts)
 
         while True:
             if self.store.is_safe_stopped(run_id):
                 self.store.emit_event(run_id, "SAFE_STOP_TRIGGERED")
                 return "HALTED"
+
+            # A developer may have committed while the last round ran.
+            if self._sync_external_changes(run_id, artifacts):
+                self.propagate_upstream_drift(run_id, artifacts)
 
             records = {nid: self.store.get_node(run_id, nid) for nid in self.stages}
 
@@ -345,12 +446,16 @@ class OrchestrationEngine:
         stage_root = self.workspace_dir / STAGING_DIRNAME / spec.node_id
         staging = stage_root / "work"
         target = self.workspace_dir / spec.artifact_dir if spec.artifact_dir else None
+        # Promotion checks for commits to this stage's artifact made after this point.
+        base_sha = self.repo.head()
         try:
             upstream = self._snapshot_inputs(input_ids, artifacts, stage_root / "inputs")
             # Starts from this stage's own last accepted output; seed_from files are
             # layered on top in each attempt (_seed_upstream) and are never promoted.
             reset_staging(staging, seed_from=target, include=spec.include)
-            await self._attempt_stage(run_id, spec, artifacts, rec, upstream, upstream_hashes, staging, target)
+            await self._attempt_stage(
+                run_id, spec, artifacts, rec, upstream, upstream_hashes, staging, target, base_sha
+            )
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
 
@@ -364,6 +469,7 @@ class OrchestrationEngine:
         upstream_hashes: Dict[str, str],
         staging: Path,
         target: Optional[Path],
+        base_sha: Optional[str],
     ):
         feedback: Optional[str] = None
         for attempt in range(1, spec.max_retries + 2):
@@ -429,14 +535,22 @@ class OrchestrationEngine:
                     if not gate_ok:
                         raise ValueError(f"Exit gate failed: {gate_msg}")
 
+                # Never overwrite a change someone made to this artifact while we ran.
+                if self._promote_conflict(run_id, spec, rec, base_sha):
+                    return
+
                 # Success path: only now does the run's workspace change.
                 if target is not None:
                     promote(staging, target, spec.include, exclude=seeded)
+                else:
+                    self._write_file_artifact(spec, output)
+                commit_sha = self._commit_output(run_id, spec, f"{spec.node_id}: accept attempt {attempt}")
                 # Files kept from an earlier block describe a problem that's now resolved.
                 shutil.rmtree(self.workspace_dir / BLOCKED_DIRNAME / spec.node_id, ignore_errors=True)
                 duration_ms = (time.time() - start_ts) * 1000
                 artifacts[spec.node_id] = output
                 rec.output_hash = hash_content(output)
+                rec.checkpoint_ref = commit_sha
                 rec.last_error = None
                 rec.status = (
                     NodeStatus.AWAITING_APPROVAL if spec.requires_hitl else NodeStatus.COMPLETED
@@ -450,9 +564,13 @@ class OrchestrationEngine:
                     upstream_hashes=upstream_hashes,
                     artifact_path=spec.artifact_ref,
                     rationale=rationale,
+                    commit_sha=commit_sha,
+                    author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
                 )
                 event = "HITL_CHECKPOINT_PAUSED" if spec.requires_hitl else "NODE_COMPLETED"
-                self.store.emit_event(run_id, event, spec.node_id, duration_ms=duration_ms)
+                self.store.emit_event(
+                    run_id, event, spec.node_id, duration_ms=duration_ms, metadata={"commit": commit_sha}
+                )
                 return
 
             except Exception as err:
@@ -468,10 +586,18 @@ class OrchestrationEngine:
                     if spec.fallback_fn:
                         fallback_out = await spec.fallback_fn(spec.node_id, feedback)
                         artifacts[spec.node_id] = fallback_out
+                        if target is None:
+                            self._write_file_artifact(spec, fallback_out)
+                        rec.checkpoint_ref = self._commit_output(
+                            run_id, spec, f"{spec.node_id}: fallback output"
+                        )
                         rec.output_hash = hash_content(fallback_out)
                         rec.status = NodeStatus.COMPLETED
                         self.store.upsert_node(rec)
-                        self.store.emit_event(run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id)
+                        self.store.emit_event(
+                            run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id,
+                            metadata={"commit": rec.checkpoint_ref},
+                        )
                         return
 
                     if spec.rollback_fn:
@@ -481,3 +607,43 @@ class OrchestrationEngine:
                     self.store.emit_event(
                         run_id, "NODE_ROLLBACK", spec.node_id, metadata={"error": feedback}
                     )
+
+    def _write_file_artifact(self, spec: StageSpec, output: str):
+        path = self.workspace_dir / spec.artifact_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(output, encoding="utf-8")
+
+    def _commit_output(self, run_id: str, spec: StageSpec, message: str) -> Optional[str]:
+        """Commits a stage's accepted output. Unchanged output keeps the current commit."""
+        return self.repo.commit([spec.artifact_ref], message, run_id, spec.node_id) or self.repo.head()
+
+    def _promote_conflict(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, base_sha: Optional[str]
+    ) -> bool:
+        """True (and the stage is set to re-run) if its artifact changed since the stage started.
+
+        A committed change is picked up as an external change on the next round and
+        the stage re-runs on top of it. Uncommitted edits stop the run until committed.
+        """
+        ref = spec.artifact_ref
+        uncommitted = self.repo.dirty([ref])
+        commits = self.repo.external_commits(base_sha, [ref]) if base_sha else []
+        if not uncommitted and not commits:
+            return False
+        rec.status = NodeStatus.STALE
+        if commits:
+            rec.last_error = (
+                f"Not promoted: {ref} changed while the stage ran ({commits[-1].describe()}); "
+                "re-running on top of that change"
+            )
+        else:
+            rec.last_error = (
+                f"Not promoted: uncommitted changes to {', '.join(uncommitted[:5])}; "
+                "commit them to continue"
+            )
+        self.store.upsert_node(rec)
+        self.store.emit_event(
+            run_id, "PROMOTE_CONFLICT", spec.node_id,
+            metadata={"commits": [c.to_dict() for c in commits], "uncommitted": uncommitted},
+        )
+        return True

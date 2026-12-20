@@ -8,6 +8,7 @@ What it provides:
 - **Staged, all-or-nothing output.** Every attempt works in a private staging folder. Nothing in the run's workspace changes until the policy check and exit gate pass.
 - **Verifiable gates.** Gates check structure, run real commands such as compilers and test suites, and parse JSON, so they don't depend on what the agent says about its own work.
 - **Recovery.** Failed attempts are retried with the failure fed back to the agent. Changing an upstream output re-runs everything after it. An agent can stop the run and explain why. A kill switch halts everything.
+- **Every change has an author.** Each run's workspace is a git repository. Accepted stage output is committed by the orchestrator; a developer's commit to an artifact (a merged PR, a hand fix) is recorded with its author and re-runs whatever depends on it. Promotion never overwrites a change made while a stage ran. See [the design note](docs/design/developer-prs.md).
 - **Human approval gates, lineage and an audit log**, all in SQLite.
 
 ---
@@ -112,12 +113,15 @@ flowchart TD
     I -- violation --> R
     I -- ok --> J{Exit gate}
     J -- fail --> R
-    J -- pass --> K["Promote output into the workspace<br/>COMPLETED, or AWAITING_APPROVAL"]
+    J -- pass --> CF{"Artifact committed to or edited<br/>since the stage started?"}
+    CF -- yes --> ST["Discard output, STALE<br/>PROMOTE_CONFLICT; re-runs on top of the change"]
+    CF -- no --> K["Promote output into the workspace and commit it<br/>COMPLETED, or AWAITING_APPROVAL"]
     R{Attempts left?} -- "yes: retry with the<br/>failure as feedback" --> C
     R -- no --> L["fallback_fn if set,<br/>else ROLLED_BACK"]
     K --> Z[Delete .staging/STAGE/]
     F --> Z
     L --> Z
+    ST --> Z
 ```
 
 Key properties:
@@ -125,7 +129,7 @@ Key properties:
 - **Two kinds of artifact.**
   - **File stages** (`artifact: x.md`): the agent's final reply *is* the file's contents.
   - **Folder stages** (`artifact_dir: src`): the agent writes files with its tools, and the reply is only a summary, recorded in lineage.
-- **Promotion is the only write to the workspace.** A folder is built beside its target and swapped in with renames, so it is never half-written. A failed attempt never touches accepted output.
+- **Promotion is the only write to the workspace.** A folder is built beside its target and swapped in with renames, so it is never half-written. A failed attempt never touches accepted output. Each promotion is a git commit by `SDLC Orchestrator`, with `Orchestrator-Run` and `Orchestrator-Stage` trailers; its SHA is the stage's `checkpoint_ref`, is stored in lineage and approval events, and is what `rollback_fn` receives.
 - **Retries keep their work.** `work/` persists across attempts, so the agent fixes its previous files in place instead of starting over.
 - **Inputs are passed by path, not content.** The prompt lists each upstream file. The agent `Read`s what it needs from `inputs/`, which is granted with `--add-dir`. Snapshots are taken when the stage starts, so a stage sees exactly the version recorded in its lineage.
 - **Outputs are hashed for change detection.** A folder's output is turned into one canonical text: its files sorted by relative path, each with a path header. That text is hashed for lineage and change detection, scanned by the policy guard, and checked by the exit gate. Build by-products such as `__pycache__` and `*.pyc` are left out.
@@ -148,6 +152,7 @@ stateDiagram-v2
     RUNNING --> FAILED: STAGE-BLOCKED, or entry gate failed
     RUNNING --> ROLLED_BACK: retries exhausted
     RUNNING --> STALE: interrupted by SAFE_STOP or a crash
+    RUNNING --> STALE: artifact changed while running (PROMOTE_CONFLICT)
 
     COMPLETED --> STALE: upstream output changed, request changed, or cli.py rerun
     AWAITING_APPROVAL --> STALE: upstream output changed, or cli.py rerun
@@ -162,7 +167,9 @@ stateDiagram-v2
 - `BLOCKED_OR_FAILED`: nothing can run and no gate is waiting, because a stage is `FAILED` or `ROLLED_BACK`.
 - `HALTED`: SAFE_STOP was triggered.
 
-Upstream changes are checked whenever `run`, `approve` or `rerun` starts. Each accepted output is compared with what's on disk. If an output changed, every stage after it becomes `STALE`, including stages that previously failed, since their inputs are now different.
+Upstream changes are checked whenever `run`, `approve` or `rerun` starts, and again before each round of stages. Developers' commits to artifacts are recorded first (#12); then each accepted output is compared with what's on disk. If an output changed, every stage after it becomes `STALE`, including stages that previously failed, since their inputs are now different.
+
+`run` raises `UncommittedChanges` (the CLI exits with status 1) if an artifact has uncommitted edits, because they would have no author on record (#12).
 
 ---
 
@@ -211,7 +218,7 @@ testing   FAILED   1
      validation, but SQLite silently uses 0 instead ... Location: webhook_ingest/config.py:61 ...
 ```
 
-**Recovery:** fix the cause upstream and resume with `cli.py run`. If you fixed it by editing the upstream output by hand, the change is detected (#7) and the failed stage is retried automatically. The `.blocked/` folder is cleared once the stage passes.
+**Recovery:** fix the cause upstream and resume with `cli.py run`. If you fixed it by committing a change to the upstream output, the change is recorded (#12) and detected (#7), and the failed stage is retried automatically. The `.blocked/` folder is cleared once the stage passes.
 
 **Why this exists (live):** before this rule, the first live run gave `requirements` no request to analyze. Both `requirements` and `architecture` wrote polished "BLOCKED" placeholder documents, and both passed their text-matching gates. A placeholder that passes its gate is worse than a failure.
 
@@ -241,14 +248,14 @@ testing   FAILED   1
 
 ### 7. An upstream output changes
 
-**Trigger:** someone edits an accepted output by hand, or a stage re-runs and produces different output.
+**Trigger:** a developer commits a change to an accepted output (#12), or a stage re-runs and produces different output.
 
 1. When `run`, `approve` or `rerun` starts, the engine compares each accepted output's hash with what's on disk. For a changed output, it records `UPSTREAM_DRIFT_DETECTED` and accepts the new hash as that output's version.
 2. It then walks the DAG and marks every later stage `STALE` (`NODE_MARKED_STALE`), including failed and rolled-back ones.
 3. Those stages re-run against the new version, and approval gates have to be approved again.
 
-**Demo:** step 3 of `cli.py demo` adds a requirement to `requirements.md`, and everything after it re-runs.
-**(live)** Hand-fixing QA-1 and QA-2 in `src/webhook_ingest/config.py` re-ran `testing`, `documentation` and `release_readiness`. The `FAILED` testing stage from #3 was included.
+**Demo:** step 3 of `cli.py demo` commits a new requirement to `requirements.md` as a developer, and everything after it re-runs.
+**(live)** Hand-fixing QA-1 and QA-2 (before changes had to be committed) in `src/webhook_ingest/config.py` re-ran `testing`, `documentation` and `release_readiness`. The `FAILED` testing stage from #3 was included.
 
 ### 8. The request changes
 
@@ -278,7 +285,30 @@ testing   FAILED   1
 
 **Trigger:** a stage with `requires_hitl: true` passes its gates.
 
-**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again.
+**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again. `HITL_APPROVED` records the commit SHA approved.
+
+### 12. A developer changes an artifact
+
+**Trigger:** someone changes a stage's output: a PR merged into the run workspace, or a direct fix such as QA-1.
+
+- **Committed:** when a command starts, and before each round of stages, the engine lists commits since each stage's `checkpoint_ref` that touch its artifact and lack the orchestrator's trailer. Each one is recorded as `EXTERNAL_CHANGE` (SHA, author, subject, and PR number from `(#42)` or `Merge pull request #42`) and as a lineage row with attempt 0. The stage's `checkpoint_ref` moves to that commit, so it is reported once. Drift detection (#7) then re-runs everything downstream.
+- **Not committed:** `run` stops with `UNCOMMITTED_CHANGES`, lists the paths, and prints the `git add` / `git commit` commands. Files outside artifact paths (scratch notes, say) are ignored.
+
+```bash
+git -C .orchestrator/workspace/<run-id> commit -am "Bound read_timeout to a finite range (#42)"
+uv run python cli.py run --live --run-id <run-id>
+uv run python cli.py history --run-id <run-id> --node implementation
+```
+
+**Demo:** step 3 commits as `dev@company.com` with `(#42)`; step 4b's history shows the external change between the orchestrator's attempts.
+
+### 13. A developer changes an artifact while its stage runs
+
+**Trigger:** a commit or edit to, say, `src/` lands while `implementation` is running.
+
+**Engine:** the stage records `HEAD` when it starts. After its gates pass, and before promoting, it checks its artifact path for commits since then and for uncommitted edits. Either one means `PROMOTE_CONFLICT`: the attempt's output is discarded, never overwriting the change, and the stage becomes `STALE` with the reason in `last_error`.
+- A committed change is recorded as `EXTERNAL_CHANGE` on the next round. The stage re-runs, starting from the current files, so the agent builds on the developer's version.
+- An uncommitted change stops the run as in #12, until it's committed.
 
 ---
 
@@ -343,12 +373,13 @@ Placeholders in `shell_check`:
 | `run [--live] --run-id ID [--request TEXT \| --request-file PATH]` | Starts or resumes a run. A request is required on a run's first start; a new one re-runs the affected stages |
 | `approve [--live] --run-id ID --node STAGE --approver WHO` | Approves a stage waiting at a gate, then continues the run |
 | `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
-| `status --run-id ID` | Shows each stage's status, attempt count and output hash, plus the error for failed stages |
+| `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages |
+| `history --run-id ID [--node STAGE]` | Shows who changed each artifact: agent attempts and developer commits, with SHAs and authors |
 | `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover and end-to-end latency |
 | `stop [--clear]` | Sets or clears the global SAFE_STOP |
 | `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
 
-`run`, `approve`, `rerun` and `status` also accept `--workflow PATH` (default `workflows/sdlc.yaml`).
+`run`, `approve`, `rerun` and `status` also accept `--workflow PATH` (default `workflows/sdlc.yaml`). `run`, `approve` and `rerun` exit with status 1 if an artifact has uncommitted changes (#12).
 
 ---
 
@@ -360,7 +391,8 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 .orchestrator/
 ├── state.db                       SQLite: run state, lineage, audit log
 ├── SAFE_STOP                      present = all runs halt
-└── workspace/<run-id>/
+└── workspace/<run-id>/            a git repository (created on first use, adopting any files there)
+    ├── .git/  .gitignore          ignores .staging/, .blocked/, promote's swap folders, bytecode
     ├── request.md                 the run's input
     ├── requirements.md  architecture.md  README.md  release.json   (file stages)
     ├── src/  qa/                  (folder stages)
@@ -370,9 +402,9 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 
 | Table | Contents |
 |---|---|
-| `node_states` | Each stage's status, attempt count, input and output hashes, and last error |
-| `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, and the rationale. Live runs include the role, tools, cost, and the agent's summary for folder stages |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `node_states` | Each stage's status, attempt count, input and output hashes, `checkpoint_ref` (the commit of its accepted output), and last error |
+| `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -381,7 +413,10 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 ## Known limitations
 
 - **SAFE_STOP is global and checked between steps.** It doesn't interrupt a Claude call that's already running. The `runs.halted` column, which would stop a single run, is never set by the CLI.
-- **Hand edits are noticed only when a command starts.** Changes made while a run is in progress are picked up by the next `run`, `approve` or `rerun`.
+- **Developer changes are checked between rounds, not continuously.** A commit made while a round runs is caught at promotion for the stage that owns the artifact (#13), and at the next round for everything else.
+- **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. Case 2 in the [design note](docs/design/developer-prs.md) (bot-authored PRs through the forge) closes this.
+- **`request.md` is committed by the orchestrator** when the CLI saves it, so a hand edit to it is attributed to the orchestrator.
+- **There's no remote.** Getting a merged PR into a run workspace (`git pull`, a merge webhook) is left to the deployment.
 - **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
 - **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
 - **Some hooks are code-only.** `entry_gate`, `fallback_fn` and `rollback_fn` exist on `StageSpec`, but the YAML loader can't set them. In practice, `ROLLED_BACK` means "retries ran out". Nothing needs undoing, because failed attempts never reach the workspace.
@@ -400,7 +435,9 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 |---|---|
 | `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, attempts and retries, change detection, approvals, blocked stages, seeding and promotion |
 | `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs, the policy guard and the exit gates |
+| `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, and listing developers' commits with authors and PR numbers |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place |
 | `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, SAFE_STOP |
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
+| `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (case 1 built; cases 2 and 3 proposed) |

@@ -69,7 +69,9 @@ class StateStore:
                     artifact_path TEXT,
                     rationale TEXT,
                     approved_by TEXT,
-                    timestamp REAL NOT NULL
+                    timestamp REAL NOT NULL,
+                    commit_sha TEXT,
+                    author TEXT
                 );
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +83,11 @@ class StateStore:
                     timestamp REAL NOT NULL
                 );
             """)
+            # Databases created before lineage recorded commits.
+            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(decision_lineage)")}
+            for column in ("commit_sha", "author"):
+                if column not in have:
+                    self.conn.execute(f"ALTER TABLE decision_lineage ADD COLUMN {column} TEXT")
 
     def create_run(self, run_id: str, node_ids: List[str]):
         now = time.time()
@@ -147,12 +154,15 @@ class StateStore:
         artifact_path: str,
         rationale: str,
         approved_by: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        author: Optional[str] = None,
     ):
         with self.conn:
             self.conn.execute(
                 """INSERT INTO decision_lineage
-                   (run_id, node_id, attempt, prompt_hash, upstream_hashes, artifact_path, rationale, approved_by, timestamp)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (run_id, node_id, attempt, prompt_hash, upstream_hashes, artifact_path, rationale,
+                    approved_by, timestamp, commit_sha, author)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     node_id,
@@ -163,6 +173,8 @@ class StateStore:
                     rationale,
                     approved_by,
                     time.time(),
+                    commit_sha,
+                    author,
                 ),
             )
 

@@ -4,6 +4,9 @@ import functools
 import json
 import os
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -12,11 +15,11 @@ from orchestrator.engine import (
     REQUEST_ID,
     OrchestrationEngine,
     StageSpec,
+    UncommittedChanges,
     UpstreamArtifact,
 )
 from orchestrator.loader import load_workflow_from_yaml
 from orchestrator.state import StateStore
-from orchestrator.workspace import bundle_dir
 
 WORKSPACE_DIR = Path(".orchestrator/workspace")
 DEFAULT_WORKFLOW = "workflows/sdlc.yaml"
@@ -258,48 +261,60 @@ def save_request(run_id: str, text: str):
     (run_dir / REQUEST_FILENAME).write_text(text.strip() + "\n", encoding="utf-8")
 
 
-def load_artifacts(run_id: str, stages: List[StageSpec]) -> Dict[str, str]:
-    run_dir = WORKSPACE_DIR / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    artifacts: Dict[str, str] = {}
-    request_path = run_dir / REQUEST_FILENAME
-    if request_path.exists():
-        artifacts[REQUEST_ID] = request_path.read_text(encoding="utf-8")
-    for stage in stages:
-        if stage.artifact_dir:
-            bundle = bundle_dir(run_dir / stage.artifact_dir, stage.include)
-            if bundle:
-                artifacts[stage.node_id] = bundle
-            continue
-        path = run_dir / stage.artifact_path
-        if path.exists():
-            artifacts[stage.node_id] = path.read_text(encoding="utf-8")
-    return artifacts
-
-
-def save_artifacts(run_id: str, artifacts: Dict[str, str], stages: List[StageSpec]):
-    """Writes single-file artifacts. Folder artifacts are promoted by the engine."""
-    run_dir = WORKSPACE_DIR / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    for stage in stages:
-        if stage.artifact_dir:
-            continue
-        if stage.node_id in artifacts:
-            path = run_dir / stage.artifact_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(artifacts[stage.node_id], encoding="utf-8")
-
-
 def print_status(store: StateStore, run_id: str, stages: List[StageSpec]):
-    print(f"\n{'STAGE':<20} {'STATUS':<20} {'ATTEMPTS':<10} {'OUTPUT_HASH':<18}")
-    print("-" * 70)
+    print(f"\n{'STAGE':<20} {'STATUS':<20} {'ATTEMPTS':<10} {'OUTPUT_HASH':<18} {'COMMIT':<10}")
+    print("-" * 82)
     for stage in stages:
         rec = store.get_node(run_id, stage.node_id)
+        commit = (rec.checkpoint_ref or "-")[:10]
         print(
-            f"{rec.node_id:<20} {rec.status.value:<20} {rec.attempt:<10} {(rec.output_hash or '-'):<18}"
+            f"{rec.node_id:<20} {rec.status.value:<20} {rec.attempt:<10} {(rec.output_hash or '-'):<18} {commit:<10}"
         )
-        if rec.status.value in ("FAILED", "ROLLED_BACK") and rec.last_error:
+        if rec.status.value in ("FAILED", "ROLLED_BACK", "STALE") and rec.last_error:
             print(f"  └─ {rec.last_error}")
+
+
+def print_history(store: StateStore, run_id: str, node: Optional[str] = None):
+    """Who changed each artifact, and why: agent attempts and developers' commits."""
+    query = "SELECT * FROM decision_lineage WHERE run_id = ?"
+    params: list = [run_id]
+    if node:
+        query += " AND node_id = ?"
+        params.append(node)
+    rows = store.conn.execute(query + " ORDER BY id", params).fetchall()
+    if not rows:
+        print(f"No history for {run_id}" + (f" / {node}" if node else ""))
+        return
+    for r in rows:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["timestamp"]))
+        kind = "external change" if r["attempt"] == 0 else f"attempt {r['attempt']}"
+        commit = (r["commit_sha"] or "-")[:10]
+        print(f"{when}  {r['node_id']:<18} {kind:<16} {commit:<10}  {r['author'] or '-'}")
+        summary = (r["rationale"] or "").strip().splitlines()
+        if summary:
+            print(f"    {summary[0][:110]}")
+
+
+def explain_uncommitted(err: UncommittedChanges):
+    print(f"Stopped: {err}", file=sys.stderr)
+    print(
+        "Artifact changes must be committed so the change has an author on record. Commit them, then re-run:\n"
+        f"  git -C {err.workspace_dir} add -- {' '.join(err.paths)}\n"
+        f"  git -C {err.workspace_dir} commit -m \"<what and why>\"",
+        file=sys.stderr,
+    )
+
+
+def commit_as_developer(run_dir: Path, path: str, author: str, message: str):
+    """Demo only: a developer's change, merged the way a PR would be."""
+    git = ["git", "-C", str(run_dir), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    subprocess.run([*git, "add", "--", path], check=True)
+    name, email = author.split(" <")
+    subprocess.run(
+        [*git, "-c", f"user.name={name}", "-c", f"user.email={email.rstrip('>')}",
+         "commit", "-q", "-m", message, "--", path],
+        check=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -325,41 +340,42 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     )
 
     print("=== STEP 1: Initial Run (Executes Requirements -> Self-Heals Architecture -> Pauses at HITL) ===")
-    artifacts = load_artifacts(run_id, stages)
-    status = await engine.run(run_id, artifacts)
-    save_artifacts(run_id, artifacts, stages)
+    status = await engine.run(run_id)
     print(f"Workflow State: {status}")
     print_status(store, run_id, stages)
 
     print("\n=== STEP 2: Human Approves Architecture Gate -> Parallel Fan-Out & Sync ===")
     engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
-    status = await engine.run(run_id, artifacts)
-    save_artifacts(run_id, artifacts, stages)
+    status = await engine.run(run_id)
     print(f"Workflow State: {status}")
     print_status(store, run_id, stages)
 
-    print("\n=== STEP 3: Simulate Upstream Requirement Drift Mid-Flight ===")
-    req_path = WORKSPACE_DIR / run_id / "requirements.md"
+    print("\n=== STEP 3: A Developer Merges a Requirements Change (PR #42) ===")
+    req_path = run_dir / "requirements.md"
     req_path.write_text(
         req_path.read_text(encoding="utf-8") + "\n- FR-3: Enforce HMAC-SHA256 signature verification.",
         encoding="utf-8",
     )
-    print("Modified 'requirements.md' on disk. Re-invoking orchestrator...")
-    artifacts = load_artifacts(run_id, stages)
-    status = await engine.run(run_id, artifacts)
-    save_artifacts(run_id, artifacts, stages)
+    commit_as_developer(
+        run_dir, "requirements.md", "Demo Developer <dev@company.com>",
+        "Require HMAC-SHA256 signatures on webhooks (#42)",
+    )
+    print("Committed 'requirements.md' as dev@company.com. Re-invoking orchestrator...")
+    status = await engine.run(run_id)
     print(f"Workflow State after Drift Re-Planning: {status}")
     print_status(store, run_id, stages)
 
     print("\n=== STEP 4: Re-Approve Updated Architecture & Approve Final Release Readiness ===")
     engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
-    await engine.run(run_id, artifacts)
+    await engine.run(run_id)
     engine.approve_node(run_id, "release_readiness", approver="release-manager@company.com")
 
-    final_status = await engine.run(run_id, artifacts)
-    save_artifacts(run_id, artifacts, stages)
+    final_status = await engine.run(run_id)
     print(f"Final Workflow State: {final_status}")
     print_status(store, run_id, stages)
+
+    print("\n=== STEP 4b: Who Changed What (Lineage With Commits and Authors) ===")
+    print_history(store, run_id)
 
     print("\n=== STEP 5: Reliability & Observability Metrics ===")
     print(json.dumps(store.compute_metrics(run_id), indent=2))
@@ -398,6 +414,9 @@ def main():
     p_stat = sub.add_parser("status", help="Show current DAG node statuses")
     p_stat.add_argument("--workflow", default=DEFAULT_WORKFLOW)
     p_stat.add_argument("--run-id", default="run-001")
+    p_hist = sub.add_parser("history", help="Show who changed each artifact: agent attempts and developer commits")
+    p_hist.add_argument("--run-id", default="run-001")
+    p_hist.add_argument("--node", help="Only this stage")
     p_met = sub.add_parser("metrics", help="Show reliability, retry, rollback, and MTTR metrics")
     p_met.add_argument("--run-id", default="run-001")
     p_stop = sub.add_parser("stop", help="Trigger global SAFE_STOP kill switch")
@@ -420,6 +439,8 @@ def main():
     elif args.cmd == "status":
         stages, _, _ = load_workflow_from_yaml(args.workflow, WORKSPACE_DIR / args.run_id)
         print_status(store, args.run_id, stages)
+    elif args.cmd == "history":
+        print_history(store, args.run_id, args.node)
     elif args.cmd == "metrics":
         print(json.dumps(store.compute_metrics(args.run_id), indent=2))
     elif args.cmd in ("run", "approve", "rerun"):
@@ -444,9 +465,12 @@ def main():
         elif args.cmd == "rerun":
             engine.invalidate(args.run_id, args.node)
             print(f"Marked '{args.node}' and everything after it for re-run in {args.run_id}.")
-        artifacts = load_artifacts(args.run_id, stages)
-        result = asyncio.run(engine.run(args.run_id, artifacts))
-        save_artifacts(args.run_id, artifacts, stages)
+        try:
+            result = asyncio.run(engine.run(args.run_id))
+        except UncommittedChanges as err:
+            explain_uncommitted(err)
+            print_status(store, args.run_id, stages)
+            sys.exit(1)
         print(f"Workflow state: {result}")
         print_status(store, args.run_id, stages)
 
