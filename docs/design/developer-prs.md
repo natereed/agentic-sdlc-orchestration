@@ -1,6 +1,6 @@
 # Design note: developer pull requests in the SDLC workflow
 
-Status: case 1 implemented (commit 54de4eb); cases 2 and 3 proposed.
+Status: case 1 implemented (commit 54de4eb); case 2 implemented; case 3 proposed.
 
 ## Problem
 
@@ -117,24 +117,67 @@ is a deployment concern, left out here.
   at the next scheduling round (for everything else). A stage that already
   consumed the old version in the same round is caught by drift on that round.
 
-## Case 2: agent output becomes a PR (proposed)
+## Case 2: agent output becomes a PR (implemented)
 
-Promote pushes `run/<id>/<stage>` and opens a PR against `run/<id>` instead of
-committing directly.
+A stage with `review: pr` is delivered as a pull request instead of a direct
+commit, so agent code goes through the same review as a developer's.
 
-- The exit gate runs as the PR's CI; the stage is AWAITING_APPROVAL while the
-  PR is open with green checks.
-- `approve` becomes a PR approval; the reviewer's forge login replaces
-  `--approver`. Merge completes the stage, and the merge SHA is the
-  `checkpoint_ref`.
-- Review comments ("changes requested") become the next attempt's feedback.
-- Orchestrator commits are made by a bot account and verified by the forge,
-  replacing the trailer check from case 1.
+### Decisions
 
-Needs: a forge adapter (`gh` CLI to start), a new `node_states` column set
-(`pr_url`, `head_sha`, `base_sha`), and a poll or webhook to learn about
-reviews and merges. Open question: does every stage get a PR, or only code
-stages (`artifact_dir`)? Documents could stay on the current path.
+- **Opt-in per stage.** `review: pr` on the stage; the workflow's `review:`
+  block picks the forge and the round limit. In `sdlc.yaml` the code stages
+  (`implementation`, `testing`) use it; the document stages keep CLI approval.
+  This answers the open question: code stages by default, but any stage can opt in.
+- **Two forges, one interface.** `LocalForge` keeps PRs in the state DB and is
+  reviewed with `cli.py pr ...`, so the feature works offline and in tests.
+  `GitHubForge` uses `gh` and the workspace's git remote.
+- **PR state lives in its own table** (`stage_prs`), not in `node_states`
+  columns as first proposed: a stage's PR has more fields (round count, pending
+  feedback, last review seen) than fit naturally on the node.
+- **Polling, not webhooks.** The engine reads PR state before each round. A
+  webhook would only trigger the same `run`.
+
+### Rules
+
+1. **A passing attempt is committed to `orchestrator/<run-id>/<stage>`**, built
+   in a temporary worktree so the workspace's checkout is untouched. The first
+   revision branches from the base branch's HEAD; later ones build on the PR
+   branch (after fetching it, so reviewer fixups are included). The exit gate
+   result is posted as the `orchestrator/exit-gate` check. The stage is
+   AWAITING_APPROVAL.
+2. **Approval of the current head merges** with a merge commit; approvals of an
+   older revision don't count, and a reviewer whose latest review requests
+   changes on the head blocks it. The approver is written to the lineage row
+   of the revision that merged; the merge SHA becomes `checkpoint_ref`.
+3. **Changes requested become feedback.** The review body and inline comments
+   are stored on the PR record, and the stage goes STALE. The next attempt starts
+   from the PR's files (file stages get their previous revision as
+   `previous/<file>`), receives the review, and pushes to the same PR. Gate
+   failures during that revision are appended to, not substituted for, the review.
+4. **Round limit.** More than `max_rounds` change requests fail the stage; the PR
+   stays open, so a person can push a fix and approve it.
+5. **Closed PR → stage FAILED.** `rerun` opens a fresh PR.
+6. **Merge conflict → superseded.** The PR is closed with an explanation and the
+   stage re-runs from the current base into a new PR.
+7. **No diff, no PR.** A re-run that reproduces the base branch exactly completes
+   without a PR (`PR_SKIPPED`), e.g. after an upstream change that didn't affect
+   the code.
+8. **Reviewer commits are attributed.** When the PR merges, commits on it without
+   the orchestrator trailer are recorded as `EXTERNAL_CHANGE` (case 1's mechanism).
+9. **GitHub base sync.** Before each round the base branch is pulled; the
+   orchestrator's direct commits are pushed. If both sides moved, they're joined
+   with a merge commit rather than rebased, so SHAs in lineage stay valid.
+
+### Not built
+
+- **Verified orchestrator identity.** The trailer still identifies orchestrator
+  commits; signed or bot-authored commits would make it trustworthy. On GitHub,
+  branch protection on the base branch is the practical control meanwhile.
+- **External CI as a merge condition** beyond what the forge enforces. `gh pr
+  merge` respects branch protection, so required checks there do apply.
+- **A test against GitHub itself.** `GitHubForge`'s git operations are tested
+  against a real local remote; `gh` is replaced by a stand-in returning
+  GitHub-shaped JSON.
 
 ## Case 3: a developer is the executor for a stage (proposed)
 
@@ -153,7 +196,8 @@ the QA-1/QA-2 loop from `live-test-001` with no manual steps.
 
 ## Rollout
 
-1. Case 1 — fixes the audit gap and the overwrite hazard; no external services.
-2. Case 2 — replaces promote and approve with the forge; needs a bot identity.
+1. Case 1 — fixes the audit gap and the overwrite hazard; no external services. Done.
+2. Case 2 — replaces promote and approve with the forge for opted-in stages. Done,
+   except a verified bot identity.
 3. Case 3 — when a stage genuinely needs a person; the STAGE-BLOCKED → issue
    hybrid can come first, as it reuses case 1.

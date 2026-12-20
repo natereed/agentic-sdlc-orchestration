@@ -9,6 +9,11 @@ workflow:
         reason: "Hardcoded API secret key detected"
       - pattern: 'rm\s+-rf\s+/'
         reason: "Destructive filesystem command detected"
+  # Stages with `review: pr` are delivered as pull requests: approval merges them,
+  # "changes requested" sends the review back to the agent as feedback.
+  review:
+    forge: local      # PRs kept in the state DB, reviewed with `cli.py pr ...`; or github
+    max_rounds: 3     # change requests per PR before the stage fails
 
 stages:
   - id: requirements
@@ -48,7 +53,8 @@ stages:
     # which is promoted to <run workspace>/src/ only after the gates pass.
     artifact_dir: src
     include: ["**/*.py"]
-    requires_hitl: false
+    # Code goes through review like a developer's: a PR, merged on approval.
+    review: pr
     max_retries: 2
     agent:
       role: "Senior Software Engineer"
@@ -66,7 +72,7 @@ stages:
     # Only the files this stage adds (its tests and report) are kept, in qa/.
     artifact_dir: qa
     seed_from: [implementation]
-    requires_hitl: false
+    review: pr
     max_retries: 2
     agent:
       role: "QA & Verification Engineer"

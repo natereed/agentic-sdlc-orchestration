@@ -18,7 +18,9 @@ from orchestrator.engine import (
     UncommittedChanges,
     UpstreamArtifact,
 )
-from orchestrator.loader import load_workflow_from_yaml
+from orchestrator.forge import APPROVED, CHANGES_REQUESTED, COMMENTED, LocalForge, make_forge
+from orchestrator.gitrepo import RunRepo
+from orchestrator.loader import load_review_config, load_workflow_from_yaml
 from orchestrator.state import StateStore
 
 WORKSPACE_DIR = Path(".orchestrator/workspace")
@@ -102,7 +104,9 @@ async def live_claude_executor(
         )
         retry_fix = "Fix this issue."
     retry_clause = (
-        f"\n\nPREVIOUS ATTEMPT FAILED VALIDATION:\n{feedback}\n{retry_fix}" if feedback else ""
+        f"\n\nFEEDBACK ON YOUR PREVIOUS ATTEMPT (validation failures or a code review):\n{feedback}\n{retry_fix}"
+        if feedback
+        else ""
     )
     blocked_rule = (
         "If you cannot do this stage's work because an input is missing or unusable, do not "
@@ -193,18 +197,38 @@ class SimulatedClaudeExecutor:
 
         if spec.node_id == "implementation":
             # Folder stage: write files into the staging folder, as Claude would with its tools.
-            (staging_dir / "webhooks").mkdir(parents=True, exist_ok=True)
-            (staging_dir / "webhooks" / "__init__.py").write_text(
+            # Like Claude, it edits what's already there (the accepted version, or the open
+            # PR's latest revision) rather than starting over.
+            pkg = staging_dir / "webhooks"
+            pkg.mkdir(parents=True, exist_ok=True)
+            if feedback and "Changes were requested" in feedback:
+                (pkg / "dedupe.py").write_text(
+                    "import threading\n\n"
+                    "_seen: set[str] = set()\n"
+                    "_lock = threading.Lock()\n\n\n"
+                    "def first_time(event_id: str) -> bool:\n"
+                    "    with _lock:  # check-and-add must be atomic across request threads\n"
+                    "        if event_id in _seen:\n            return False\n"
+                    "        _seen.add(event_id)\n        return True\n",
+                    encoding="utf-8",
+                )
+                return (
+                    "Made first_time() atomic with a lock, as requested in review.",
+                    "Addressed review: guarded the dedupe check-and-add with a lock.",
+                )
+            if (pkg / "handler.py").exists():
+                return "No changes needed.", "Implementation already matches the approved architecture."
+            (pkg / "__init__.py").write_text(
                 "from .handler import handle_webhook\n", encoding="utf-8"
             )
-            (staging_dir / "webhooks" / "dedupe.py").write_text(
+            (pkg / "dedupe.py").write_text(
                 "_seen: set[str] = set()\n\n\n"
                 "def first_time(event_id: str) -> bool:\n"
                 "    if event_id in _seen:\n        return False\n"
                 "    _seen.add(event_id)\n    return True\n",
                 encoding="utf-8",
             )
-            (staging_dir / "webhooks" / "handler.py").write_text(
+            (pkg / "handler.py").write_text(
                 "from .dedupe import first_time\n\n\n"
                 "def handle_webhook(event_id: str, payload: dict) -> dict:\n"
                 "    status = 'accepted' if first_time(event_id) else 'duplicate'\n"
@@ -261,6 +285,56 @@ def save_request(run_id: str, text: str):
     (run_dir / REQUEST_FILENAME).write_text(text.strip() + "\n", encoding="utf-8")
 
 
+def build_engine(store: StateStore, workflow_path: str, run_id: str, live: bool):
+    """The engine for a run: its stages, executor, policy guard and (if needed) forge."""
+    run_dir = WORKSPACE_DIR / run_id
+    stages, agent_configs, policy_guard = load_workflow_from_yaml(workflow_path, run_dir)
+    review = load_review_config(workflow_path)
+    forge = (
+        make_forge(review, store.conn, run_dir, run_id) if any(s.review == "pr" for s in stages) else None
+    )
+    if live:
+        executor = functools.partial(live_claude_executor, agent_configs=agent_configs)
+    else:
+        executor = SimulatedClaudeExecutor()
+    engine = OrchestrationEngine(
+        store, stages, executor, policy_guard, workspace_dir=run_dir,
+        forge=forge, max_review_rounds=review["max_rounds"],
+    )
+    return engine, stages
+
+
+def local_forge(store: StateStore, workflow_path: str, run_id: str) -> LocalForge:
+    if load_review_config(workflow_path)["forge"] != "local":
+        sys.exit("This workflow's PRs are on GitHub: review them there.")
+    return LocalForge(store.conn, RunRepo(WORKSPACE_DIR / run_id), run_id)
+
+
+def print_prs(forge: LocalForge):
+    rows = forge.list()
+    if not rows:
+        print("No pull requests.")
+    for pr in rows:
+        reviews = forge.activity(pr["number"], kind="review")
+        last = f"; last review: {reviews[-1]['state']} by {reviews[-1]['actor']}" if reviews else ""
+        print(f"#{pr['number']:<3} {pr['state']:<7} {pr['title']}  ({pr['branch']}{last})")
+
+
+def print_pr(forge: LocalForge, number: int, diff: bool):
+    pr = forge.get(number)
+    print(f"PR #{number}: {pr['title']}\nState: {pr['state']}   {pr['branch']} -> {pr['base']}\n")
+    print(pr["body"] or "")
+    print("--- activity ---")
+    for a in forge.activity(number):
+        sha = f" @{a['commit_sha'][:10]}" if a["commit_sha"] else ""
+        state = f" {a['state']}" if a["state"] else ""
+        print(f"{a['created_at'][:19]}  {a['kind']}{state} by {a['actor']}{sha}")
+        for line in (a["body"] or "").strip().splitlines()[:8]:
+            print(f"    {line}")
+    print("--- changes ---")
+    print(forge.diff(number, stat=not diff))
+
+
 def print_status(store: StateStore, run_id: str, stages: List[StageSpec]):
     print(f"\n{'STAGE':<20} {'STATUS':<20} {'ATTEMPTS':<10} {'OUTPUT_HASH':<18} {'COMMIT':<10}")
     print("-" * 82)
@@ -272,6 +346,9 @@ def print_status(store: StateStore, run_id: str, stages: List[StageSpec]):
         )
         if rec.status.value in ("FAILED", "ROLLED_BACK", "STALE") and rec.last_error:
             print(f"  └─ {rec.last_error}")
+        pr = store.get_stage_pr(run_id, stage.node_id) if stage.review == "pr" else None
+        if pr and pr.state == "OPEN" and rec.status.value == "AWAITING_APPROVAL":
+            print(f"  └─ PR #{pr.number} awaiting review: {pr.url}")
 
 
 def print_history(store: StateStore, run_id: str, node: Optional[str] = None):
@@ -289,7 +366,8 @@ def print_history(store: StateStore, run_id: str, node: Optional[str] = None):
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["timestamp"]))
         kind = "external change" if r["attempt"] == 0 else f"attempt {r['attempt']}"
         commit = (r["commit_sha"] or "-")[:10]
-        print(f"{when}  {r['node_id']:<18} {kind:<16} {commit:<10}  {r['author'] or '-'}")
+        approved = f"  approved by {r['approved_by']}" if r["approved_by"] else ""
+        print(f"{when}  {r['node_id']:<18} {kind:<16} {commit:<10}  {r['author'] or '-'}{approved}")
         summary = (r["rationale"] or "").strip().splitlines()
         if summary:
             print(f"    {summary[0][:110]}")
@@ -329,28 +407,45 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     shutil.rmtree(run_dir, ignore_errors=True)
     save_request(run_id, WEBHOOK_REQUEST)
 
-    stages, _agent_configs, policy_guard = load_workflow_from_yaml(workflow_path, run_dir)
     store = StateStore(db_file)
-    engine = OrchestrationEngine(
-        store=store,
-        stages=stages,
-        executor=SimulatedClaudeExecutor(),
-        policy_guard=policy_guard,
-        workspace_dir=run_dir,
-    )
+    engine, stages = build_engine(store, workflow_path, run_id, live=False)
+    forge = engine.forge
+
+    async def step(title: str):
+        print(f"\n=== {title} ===")
+        status = await engine.run(run_id)
+        print(f"Workflow State: {status}")
+        print_status(store, run_id, stages)
+
+    def open_pr(node: str) -> int:
+        return store.get_stage_pr(run_id, node).number
 
     print("=== STEP 1: Initial Run (Executes Requirements -> Self-Heals Architecture -> Pauses at HITL) ===")
     status = await engine.run(run_id)
     print(f"Workflow State: {status}")
     print_status(store, run_id, stages)
 
-    print("\n=== STEP 2: Human Approves Architecture Gate -> Parallel Fan-Out & Sync ===")
     engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
-    status = await engine.run(run_id)
-    print(f"Workflow State: {status}")
-    print_status(store, run_id, stages)
+    await step("STEP 2: Architecture Approved -> Implementation Opens a Pull Request")
+    print()
+    print_prs(forge)
 
-    print("\n=== STEP 3: A Developer Merges a Requirements Change (PR #42) ===")
+    number = open_pr("implementation")
+    forge.submit_review(
+        number, "staff-engineer@company.com", CHANGES_REQUESTED,
+        "dedupe.first_time() checks and adds without a lock: two concurrent deliveries of the "
+        "same event can both be processed. Make it atomic.",
+    )
+    await step(f"STEP 3: Reviewer Requests Changes on PR #{number} -> Agent Pushes a Revision")
+    print()
+    print_pr(forge, number, diff=False)
+
+    forge.submit_review(number, "staff-engineer@company.com", APPROVED, "Thanks, LGTM.")
+    await step(f"STEP 4: PR #{number} Approved -> Merged; Testing Opens Its PR, Docs Run in Parallel")
+    forge.submit_review(open_pr("testing"), "qa-lead@company.com", APPROVED, "Tests look right.")
+    await step("STEP 5: Testing PR Approved -> Merged; Release Readiness Waits for Sign-Off")
+
+    print("\n=== STEP 6: A Developer Merges a Requirements Change (PR #42) ===")
     req_path = run_dir / "requirements.md"
     req_path.write_text(
         req_path.read_text(encoding="utf-8") + "\n- FR-3: Enforce HMAC-SHA256 signature verification.",
@@ -365,29 +460,26 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     print(f"Workflow State after Drift Re-Planning: {status}")
     print_status(store, run_id, stages)
 
-    print("\n=== STEP 4: Re-Approve Updated Architecture & Approve Final Release Readiness ===")
     engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
-    await engine.run(run_id)
+    await step("STEP 7: Re-Approve Architecture -> Unchanged Code Needs No New PR")
     engine.approve_node(run_id, "release_readiness", approver="release-manager@company.com")
+    await step("STEP 8: Release Approved")
 
-    final_status = await engine.run(run_id)
-    print(f"Final Workflow State: {final_status}")
-    print_status(store, run_id, stages)
-
-    print("\n=== STEP 4b: Who Changed What (Lineage With Commits and Authors) ===")
+    print("\n=== STEP 9: Who Changed What (Lineage With Commits, Authors and Approvers) ===")
     print_history(store, run_id)
 
-    print("\n=== STEP 5: Reliability & Observability Metrics ===")
+    print("\n=== STEP 10: Reliability & Observability Metrics ===")
     print(json.dumps(store.compute_metrics(run_id), indent=2))
 
-    print("\n=== STEP 6: Audit Event Log (Last 10 Events) ===")
+    print("\n=== STEP 11: Audit Event Log (PR Events) ===")
     rows = store.conn.execute(
-        "SELECT node_id, event_type, duration_ms, metadata FROM audit_events WHERE run_id = ? ORDER BY id DESC LIMIT 10",
+        "SELECT node_id, event_type, metadata FROM audit_events "
+        "WHERE run_id = ? AND (event_type LIKE 'PR_%' OR event_type = 'HITL_APPROVED') ORDER BY id",
         (run_id,),
     ).fetchall()
-    for r in reversed(rows):
-        dur = f"{r['duration_ms']:.1f}ms" if r["duration_ms"] else "-"
-        print(f"  [{r['event_type']:<24}] node={str(r['node_id']):<18} duration={dur:<10} meta={r['metadata']}")
+    for r in rows:
+        print(f"  [{r['event_type']:<22}] node={str(r['node_id']):<18} meta={r['metadata'][:110]}")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Agentic SDLC Orchestration CLI")
@@ -414,6 +506,27 @@ def main():
     p_stat = sub.add_parser("status", help="Show current DAG node statuses")
     p_stat.add_argument("--workflow", default=DEFAULT_WORKFLOW)
     p_stat.add_argument("--run-id", default="run-001")
+    p_pr = sub.add_parser("pr", help="Pull requests for review: pr stages (local forge)")
+    pr_sub = p_pr.add_subparsers(dest="pr_cmd", required=True)
+    for name, help_text in (("list", "List the run's pull requests"), ("show", "Show a PR's summary, activity and changes"),
+                            ("review", "Review a PR, then continue the run"), ("close", "Close a PR without merging (fails its stage)")):
+        sp = pr_sub.add_parser(name, help=help_text)
+        sp.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+        sp.add_argument("--run-id", default="run-001")
+        if name != "list":
+            sp.add_argument("--pr", type=int, required=True)
+        if name == "show":
+            sp.add_argument("--diff", action="store_true", help="Full diff instead of a summary")
+        if name == "review":
+            decision = sp.add_mutually_exclusive_group(required=True)
+            decision.add_argument("--approve", action="store_true")
+            decision.add_argument("--request-changes", action="store_true")
+            decision.add_argument("--comment", action="store_true")
+            sp.add_argument("--body", default="", help="Your review. With --request-changes, the agent's feedback")
+            sp.add_argument("--reviewer", default="human-reviewer")
+            sp.add_argument("--live", action="store_true", help="Continue with real claude CLI instead of simulator")
+        if name == "close":
+            sp.add_argument("--by", default="human-reviewer")
     p_hist = sub.add_parser("history", help="Show who changed each artifact: agent attempts and developer commits")
     p_hist.add_argument("--run-id", default="run-001")
     p_hist.add_argument("--node", help="Only this stage")
@@ -439,13 +552,32 @@ def main():
     elif args.cmd == "status":
         stages, _, _ = load_workflow_from_yaml(args.workflow, WORKSPACE_DIR / args.run_id)
         print_status(store, args.run_id, stages)
+    elif args.cmd == "pr":
+        forge = local_forge(store, args.workflow, args.run_id)
+        if args.pr_cmd == "list":
+            print_prs(forge)
+            return
+        if args.pr_cmd == "show":
+            print_pr(forge, args.pr, args.diff)
+            return
+        if args.pr_cmd == "close":
+            forge.close(args.pr, "", actor=args.by)
+            print(f"Closed PR #{args.pr}. Its stage fails on the next run.")
+            return
+        state = APPROVED if args.approve else CHANGES_REQUESTED if args.request_changes else COMMENTED
+        head = forge.submit_review(args.pr, args.reviewer, state, args.body)
+        print(f"Recorded {state} on PR #{args.pr} at {head[:10]} by {args.reviewer}.")
+        if state == COMMENTED:
+            return
+        engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
+        resume(engine, store, args.run_id, stages)
     elif args.cmd == "history":
         print_history(store, args.run_id, args.node)
     elif args.cmd == "metrics":
         print(json.dumps(store.compute_metrics(args.run_id), indent=2))
     elif args.cmd in ("run", "approve", "rerun"):
         run_dir = WORKSPACE_DIR / args.run_id
-        stages, agent_configs, policy_guard = load_workflow_from_yaml(args.workflow, run_dir)
+        engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
         if args.cmd == "run":
             request = getattr(args, "request", None)
             if getattr(args, "request_file", None):
@@ -454,25 +586,34 @@ def main():
                 save_request(args.run_id, request)
             elif not (run_dir / REQUEST_FILENAME).exists():
                 parser.error(f"run '{args.run_id}' has no request yet: pass --request or --request-file")
-        if args.live:
-            executor = functools.partial(live_claude_executor, agent_configs=agent_configs)
-        else:
-            executor = SimulatedClaudeExecutor()
-        engine = OrchestrationEngine(store, stages, executor, policy_guard, workspace_dir=run_dir)
         if args.cmd == "approve":
-            engine.approve_node(args.run_id, args.node, args.approver)
-            print(f"Approved '{args.node}' for {args.run_id}.")
+            spec = engine.stages.get(args.node)
+            pr = store.get_stage_pr(args.run_id, args.node) if spec and spec.review == "pr" else None
+            if pr and pr.state == "OPEN" and isinstance(engine.forge, LocalForge):
+                # On the local forge, approving the stage means approving its PR.
+                engine.forge.submit_review(pr.number, args.approver, APPROVED, "Approved via cli.py approve")
+                print(f"Approved PR #{pr.number} ('{args.node}') for {args.run_id}.")
+            else:
+                try:
+                    engine.approve_node(args.run_id, args.node, args.approver)
+                except RuntimeError as err:
+                    sys.exit(str(err))
+                print(f"Approved '{args.node}' for {args.run_id}.")
         elif args.cmd == "rerun":
             engine.invalidate(args.run_id, args.node)
             print(f"Marked '{args.node}' and everything after it for re-run in {args.run_id}.")
-        try:
-            result = asyncio.run(engine.run(args.run_id))
-        except UncommittedChanges as err:
-            explain_uncommitted(err)
-            print_status(store, args.run_id, stages)
-            sys.exit(1)
-        print(f"Workflow state: {result}")
-        print_status(store, args.run_id, stages)
+        resume(engine, store, args.run_id, stages)
+
+
+def resume(engine: OrchestrationEngine, store: StateStore, run_id: str, stages: List[StageSpec]):
+    try:
+        result = asyncio.run(engine.run(run_id))
+    except UncommittedChanges as err:
+        explain_uncommitted(err)
+        print_status(store, run_id, stages)
+        sys.exit(1)
+    print(f"Workflow state: {result}")
+    print_status(store, run_id, stages)
 
 
 if __name__ == "__main__":

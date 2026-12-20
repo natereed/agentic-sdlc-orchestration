@@ -31,6 +31,23 @@ class NodeRecord:
     updated_at: float = field(default_factory=time.time)
 
 
+@dataclass
+class StagePR:
+    """The pull request carrying a `review: pr` stage's latest output."""
+
+    run_id: str
+    node_id: str
+    number: int
+    url: str
+    branch: str
+    base_sha: str  # base branch HEAD when the PR was opened
+    head_sha: Optional[str] = None  # the revision the orchestrator last pushed
+    state: str = "OPEN"  # OPEN | MERGED | CLOSED | SUPERSEDED
+    rounds: int = 0  # times changes were requested
+    reviews_seen: str = ""  # submitted_at of the newest review already handled
+    pending_feedback: Optional[str] = None  # review text for the next revision
+
+
 class StateStore:
     def __init__(self, db_path: str = ".orchestrator/state.db"):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +89,21 @@ class StateStore:
                     timestamp REAL NOT NULL,
                     commit_sha TEXT,
                     author TEXT
+                );
+                CREATE TABLE IF NOT EXISTS stage_prs (
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    base_sha TEXT NOT NULL,
+                    head_sha TEXT,
+                    state TEXT NOT NULL,
+                    rounds INTEGER DEFAULT 0,
+                    reviews_seen TEXT DEFAULT '',
+                    pending_feedback TEXT,
+                    updated_at REAL,
+                    PRIMARY KEY (run_id, node_id)
                 );
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +208,33 @@ class StateStore:
                     commit_sha,
                     author,
                 ),
+            )
+
+    def get_stage_pr(self, run_id: str, node_id: str) -> Optional[StagePR]:
+        row = self.conn.execute(
+            "SELECT * FROM stage_prs WHERE run_id = ? AND node_id = ?", (run_id, node_id)
+        ).fetchone()
+        if row is None:
+            return None
+        return StagePR(**{k: row[k] for k in StagePR.__dataclass_fields__})
+
+    def upsert_stage_pr(self, pr: StagePR):
+        fields = list(StagePR.__dataclass_fields__)
+        with self.conn:
+            self.conn.execute(
+                f"""INSERT OR REPLACE INTO stage_prs ({', '.join(fields)}, updated_at)
+                    VALUES ({', '.join('?' for _ in fields)}, ?)""",
+                [getattr(pr, f) for f in fields] + [time.time()],
+            )
+
+    def set_lineage_approval(self, run_id: str, node_id: str, commit_sha: str, approved_by: str):
+        """Records who approved the lineage row for a reviewed commit."""
+        with self.conn:
+            self.conn.execute(
+                """UPDATE decision_lineage SET approved_by = ?
+                   WHERE id = (SELECT MAX(id) FROM decision_lineage
+                               WHERE run_id = ? AND node_id = ? AND commit_sha = ?)""",
+                (approved_by, run_id, node_id, commit_sha),
             )
 
     def emit_event(

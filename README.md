@@ -9,6 +9,7 @@ What it provides:
 - **Verifiable gates.** Gates check structure, run real commands such as compilers and test suites, and parse JSON, so they don't depend on what the agent says about its own work.
 - **Recovery.** Failed attempts are retried with the failure fed back to the agent. Changing an upstream output re-runs everything after it. An agent can stop the run and explain why. A kill switch halts everything.
 - **Every change has an author.** Each run's workspace is a git repository. Accepted stage output is committed by the orchestrator; a developer's commit to an artifact (a merged PR, a hand fix) is recorded with its author and re-runs whatever depends on it. Promotion never overwrites a change made while a stage ran. See [the design note](docs/design/developer-prs.md).
+- **Code review through pull requests.** Stages marked `review: pr` don't commit to the run's branch: their output goes on a branch and a PR. Approval merges it; "changes requested" sends the review back to the agent, which pushes a revision. PRs live on a built-in local forge or on GitHub.
 - **Human approval gates, lineage and an audit log**, all in SQLite.
 
 ---
@@ -113,7 +114,10 @@ flowchart TD
     I -- violation --> R
     I -- ok --> J{Exit gate}
     J -- fail --> R
-    J -- pass --> CF{"Artifact committed to or edited<br/>since the stage started?"}
+    J -- pass --> RV{review: pr?}
+    RV -- yes --> PR["Commit to branch orchestrator/RUN/STAGE<br/>open or update its PR<br/>AWAITING_APPROVAL"]
+    PR --> Z
+    RV -- no --> CF{"Artifact committed to or edited<br/>since the stage started?"}
     CF -- yes --> ST["Discard output, STALE<br/>PROMOTE_CONFLICT; re-runs on top of the change"]
     CF -- no --> K["Promote output into the workspace and commit it<br/>COMPLETED, or AWAITING_APPROVAL"]
     R{Attempts left?} -- "yes: retry with the<br/>failure as feedback" --> C
@@ -146,7 +150,9 @@ stateDiagram-v2
 
     RUNNING --> COMPLETED: gates pass
     RUNNING --> AWAITING_APPROVAL: gates pass, requires_hitl
-    AWAITING_APPROVAL --> COMPLETED: cli.py approve
+    AWAITING_APPROVAL --> COMPLETED: cli.py approve, or its PR approved and merged
+    AWAITING_APPROVAL --> STALE: PR changes requested, or PR can't merge
+    AWAITING_APPROVAL --> FAILED: PR closed, or review rounds exhausted
 
     RUNNING --> RUNNING: gate failed, retry with feedback
     RUNNING --> FAILED: STAGE-BLOCKED, or entry gate failed
@@ -285,7 +291,7 @@ testing   FAILED   1
 
 **Trigger:** a stage with `requires_hitl: true` passes its gates.
 
-**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again. `HITL_APPROVED` records the commit SHA approved.
+**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again. `HITL_APPROVED` records the commit SHA approved. For stages reviewed as pull requests, see #14.
 
 ### 12. A developer changes an artifact
 
@@ -310,6 +316,31 @@ uv run python cli.py history --run-id <run-id> --node implementation
 - A committed change is recorded as `EXTERNAL_CHANGE` on the next round. The stage re-runs, starting from the current files, so the agent builds on the developer's version.
 - An uncommitted change stops the run as in #12, until it's committed.
 
+### 14. A pull request is reviewed
+
+**Trigger:** a `review: pr` stage passes its gates. Instead of committing to the run's branch, the engine commits to `orchestrator/<run-id>/<stage>`, opens a PR (`PR_OPENED`), posts the exit gate's result as a check, and the stage waits in `AWAITING_APPROVAL`. Before every round, the engine reads what reviewers have done since the last one:
+
+| Reviewer action | Engine |
+|---|---|
+| Approves the PR's current head | Merges it (a merge commit by the orchestrator) and pulls it in. The stage is `COMPLETED`, its `checkpoint_ref` is the merge, and the approver goes on the lineage row (`PR_MERGED`, `HITL_APPROVED`). Approvals of an older revision don't count |
+| Requests changes | Marks the stage `STALE` with the review (body plus inline comments) as the next attempt's feedback (`PR_CHANGES_REQUESTED`). The agent starts from the PR's latest files and pushes a revision to the same PR (`PR_UPDATED`); the review stays in its feedback through any retries |
+| Pushes commits to the PR branch | The next revision starts from them. When the PR merges, each is recorded as `EXTERNAL_CHANGE` under its author |
+| Requests changes more than `max_rounds` times | `FAILED` (`PR_REVIEW_ROUNDS_EXHAUSTED`). The PR stays open: push a fix and approve, and it still merges |
+| Closes the PR | `FAILED` (`PR_CLOSED`); `rerun --node` opens a fresh PR |
+| Merges it on the forge themselves | Same as approval; the merger is recorded as approver |
+
+- **The PR can't merge** (the base branch changed the same files): the PR is closed as superseded (`PR_MERGE_CONFLICT`), and the stage re-runs from the current base into a new PR.
+- **A re-run produces exactly what's already on the base branch:** no PR is opened, and the stage completes (`PR_SKIPPED`). Re-approving unchanged code would be noise.
+
+```bash
+uv run python cli.py pr list   --run-id <run-id>
+uv run python cli.py pr show   --run-id <run-id> --pr 1 [--diff]
+uv run python cli.py pr review --run-id <run-id> --pr 1 --request-changes --body "Make dedupe atomic" --reviewer you@example.com --live
+uv run python cli.py pr review --run-id <run-id> --pr 1 --approve --reviewer you@example.com --live
+```
+
+**Demo:** steps 2–5 of `cli.py demo` open the implementation PR, request a change (the dedupe check isn't atomic), approve the revision, then merge the testing PR. Step 7 shows `PR_SKIPPED` after the requirements change.
+
 ---
 
 ## Workflow YAML reference
@@ -321,6 +352,10 @@ workflow:
     block_patterns:                 # checked against every stage's output
       - pattern: 'AKIA[0-9A-Z]{16}'
         reason: "Hardcoded AWS Access Key detected"
+  review:                           # for stages with review: pr
+    forge: local                    # local (PRs in the state DB) or github (gh CLI + the workspace's remote)
+    remote: origin                  # github only
+    max_rounds: 3                   # change requests per PR before the stage fails
 
 stages:
   - id: testing                     # "request" is reserved
@@ -329,6 +364,7 @@ stages:
     include: ["**/*"]               # folder stages: which files count (default **/*)
     seed_from: [implementation]     # folder stages: read-only copies of these dependencies
     requires_hitl: false
+    review: pr                      # deliver as a pull request; review replaces requires_hitl
     max_retries: 2                  # attempts = max_retries + 1  (default 2)
     agent:
       role: "QA & Verification Engineer"        # --append-system-prompt
@@ -342,7 +378,10 @@ Loading checks:
 - every stage sets exactly one of `artifact` or `artifact_dir`, and `artifact_dir` is a subfolder of the run workspace;
 - `seed_from` is only used on folder stages, and lists only stages that are also dependencies;
 - a stage with dependencies includes `Read` in a non-empty `allowed_tools`, since it couldn't open its inputs otherwise;
-- the DAG has no cycles or unknown dependencies.
+- the DAG has no cycles or unknown dependencies;
+- `review` is `pr` or absent, and `workflow.review.forge` is `local` or `github`.
+
+**GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
 
 **Exit gate options**, checked in this order. The first failure becomes the retry feedback.
 
@@ -371,7 +410,8 @@ Placeholders in `shell_check`:
 | Command | What it does |
 |---|---|
 | `run [--live] --run-id ID [--request TEXT \| --request-file PATH]` | Starts or resumes a run. A request is required on a run's first start; a new one re-runs the affected stages |
-| `approve [--live] --run-id ID --node STAGE --approver WHO` | Approves a stage waiting at a gate, then continues the run |
+| `approve [--live] --run-id ID --node STAGE --approver WHO` | Approves a stage waiting at a gate, then continues the run. On the local forge, for a `review: pr` stage, this approves its PR |
+| `pr list \| show --pr N [--diff] \| review --pr N (--approve \| --request-changes \| --comment) [--body TEXT] [--reviewer WHO] [--live] \| close --pr N [--by WHO]` | Pull requests on the local forge (`--run-id ID` on each). `review` continues the run unless it's a comment |
 | `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
 | `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages |
 | `history --run-id ID [--node STAGE]` | Shows who changed each artifact: agent attempts and developer commits, with SHAs and authors |
@@ -392,7 +432,8 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 ├── state.db                       SQLite: run state, lineage, audit log
 ├── SAFE_STOP                      present = all runs halt
 └── workspace/<run-id>/            a git repository (created on first use, adopting any files there)
-    ├── .git/  .gitignore          ignores .staging/, .blocked/, promote's swap folders, bytecode
+    ├── .git/  .gitignore          ignores .staging/, .blocked/, promote's swap folders, bytecode;
+    │                              branches orchestrator/<run-id>/<stage> carry PR revisions
     ├── request.md                 the run's input
     ├── requirements.md  architecture.md  README.md  release.json   (file stages)
     ├── src/  qa/                  (folder stages)
@@ -404,7 +445,9 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 |---|---|
 | `node_states` | Each stage's status, attempt count, input and output hashes, `checkpoint_ref` (the commit of its accepted output), and last error |
 | `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `stage_prs` | Each `review: pr` stage's current PR: number, URL, branch, base and head commits, state, review rounds, and review feedback waiting for the next revision |
+| `local_prs`, `local_pr_activity` | The local forge: PRs, and their reviews, comments and checks |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -414,9 +457,11 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 
 - **SAFE_STOP is global and checked between steps.** It doesn't interrupt a Claude call that's already running. The `runs.halted` column, which would stop a single run, is never set by the CLI.
 - **Developer changes are checked between rounds, not continuously.** A commit made while a round runs is caught at promotion for the stage that owns the artifact (#13), and at the next round for everything else.
-- **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. Case 2 in the [design note](docs/design/developer-prs.md) (bot-authored PRs through the forge) closes this.
+- **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. On GitHub, branch protection on the base branch (PRs required) limits who can land such commits; verifying the orchestrator's identity (signed or bot-authored commits) isn't built.
+- **Reviews are polled, not pushed.** The engine reads PRs when a command starts and between rounds; a review arriving later is acted on by the next `run`, `approve`, `rerun` or `pr review`. There's no webhook listener.
+- **The GitHub forge hasn't run against GitHub.** Its git side (pushes, fetching reviewer fixups, pulling merges, joining diverged branches) is tested against a real local remote, with `gh` replaced by a stand-in that returns GitHub-shaped JSON. The `gh` commands and JSON fields are as documented by GitHub, but untested here.
 - **`request.md` is committed by the orchestrator** when the CLI saves it, so a hand edit to it is attributed to the orchestrator.
-- **There's no remote.** Getting a merged PR into a run workspace (`git pull`, a merge webhook) is left to the deployment.
+- **The local forge has no remote.** With `forge: local`, getting a change from elsewhere into a run workspace (`git pull`) is left to you; with `forge: github` the engine pulls.
 - **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
 - **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
 - **Some hooks are code-only.** `entry_gate`, `fallback_fn` and `rollback_fn` exist on `StageSpec`, but the YAML loader can't set them. In practice, `ROLLED_BACK` means "retries ran out". Nothing needs undoing, because failed attempts never reach the workspace.
@@ -433,11 +478,12 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 
 | File | Responsibility |
 |---|---|
-| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, attempts and retries, change detection, approvals, blocked stages, seeding and promotion |
+| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, attempts and retries, change detection, approvals, blocked stages, seeding and promotion, and delivering stages as PRs (opening, revising, merging) |
 | `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs, the policy guard and the exit gates |
-| `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, and listing developers' commits with authors and PR numbers |
+| `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
+| `orchestrator/forge.py` | Where stage PRs live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place |
 | `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, SAFE_STOP |
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
-| `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (case 1 built; cases 2 and 3 proposed) |
+| `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1 and 2 built; case 3 proposed) |

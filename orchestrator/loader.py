@@ -46,6 +46,9 @@ def load_workflow_from_yaml(
         unknown = [d for d in seed_from if d not in item.get("dependencies", [])]
         if unknown:
             raise ValueError(f"Stage '{nid}': seed_from {unknown} must also be listed in dependencies")
+        review = item.get("review")
+        if review not in (None, "pr"):
+            raise ValueError(f"Stage '{nid}': review must be 'pr' (or omitted), not {review!r}")
         gate_cfg = item.get("exit_gate", {})
         agent_configs[nid] = item.get("agent", {})
         # Upstream artifacts are passed as file paths, so a stage with dependencies
@@ -140,9 +143,31 @@ def load_workflow_from_yaml(
                 include=include,
                 seed_from=seed_from,
                 requires_hitl=item.get("requires_hitl", False),
+                review=review,
                 max_retries=item.get("max_retries", 2),
                 exit_gate=make_exit_gate(gate_cfg, artifact_file) if gate_cfg else None,
             )
         )
 
     return stages, agent_configs, yaml_policy_guard
+
+
+REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3}
+
+
+def load_review_config(yaml_path: str) -> dict:
+    """The workflow's `review:` settings for stages with `review: pr`.
+
+    workflow:
+      review:
+        forge: local        # local (PRs in the state DB) or github (gh CLI + git remote)
+        remote: origin      # github only: the workspace's remote
+        max_rounds: 3       # change requests per PR before the stage fails
+    """
+    raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    config = {**REVIEW_DEFAULTS, **(raw.get("workflow", {}).get("review") or {})}
+    if config["forge"] not in ("local", "github"):
+        raise ValueError(f"workflow.review.forge must be 'local' or 'github', not {config['forge']!r}")
+    if not isinstance(config["max_rounds"], int) or config["max_rounds"] < 1:
+        raise ValueError("workflow.review.max_rounds must be a positive integer")
+    return config

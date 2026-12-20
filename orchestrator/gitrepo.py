@@ -4,11 +4,15 @@ Every accepted stage output is a commit made by the orchestrator. Any other
 commit that touches an artifact is a developer's change (a merged PR, a hand
 fix): the engine records it, with its author, as an external change.
 """
+import io
 import re
+import shutil
 import subprocess
+import tarfile
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 ORCHESTRATOR_NAME = "SDLC Orchestrator"
 ORCHESTRATOR_EMAIL = "orchestrator@localhost"
@@ -60,12 +64,12 @@ class RunRepo:
     def __init__(self, root: Path):
         self.root = Path(root)
 
-    def _git(self, *args: str, input_text: Optional[str] = None) -> str:
+    def _git(self, *args: str, input_text: Optional[str] = None, cwd: Optional[Path] = None) -> str:
         proc = subprocess.run(
             # The orchestrator's own commits must not depend on the user's git
             # config: no signing prompts, no hooks.
             ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
-            cwd=self.root,
+            cwd=cwd or self.root,
             input=input_text,
             capture_output=True,
             text=True,
@@ -133,14 +137,91 @@ class RunRepo:
             return None
         return self._commit(message, run_id, stage, extra=["--", *known])
 
-    def _commit(self, message: str, run_id: str, stage: str, extra: List[str]) -> str:
-        body = f"{message}\n\n{RUN_TRAILER}: {run_id}\n{STAGE_TRAILER}: {stage}\n"
+    @staticmethod
+    def _message(message: str, run_id: str, stage: str) -> str:
+        return f"{message}\n\n{RUN_TRAILER}: {run_id}\n{STAGE_TRAILER}: {stage}\n"
+
+    @staticmethod
+    def _identity() -> List[str]:
+        return ["-c", f"user.name={ORCHESTRATOR_NAME}", "-c", f"user.email={ORCHESTRATOR_EMAIL}"]
+
+    def _commit(
+        self, message: str, run_id: str, stage: str, extra: List[str], cwd: Optional[Path] = None
+    ) -> str:
         self._git(
-            "-c", f"user.name={ORCHESTRATOR_NAME}",
-            "-c", f"user.email={ORCHESTRATOR_EMAIL}",
-            "commit", "-q", "-F", "-", *extra,
-            input_text=body,
+            *self._identity(), "commit", "-q", "-F", "-", *extra,
+            input_text=self._message(message, run_id, stage), cwd=cwd,
         )
+        return self._git("rev-parse", "HEAD", cwd=cwd).strip()
+
+    # -- branches, for stages delivered as pull requests ---------------------
+
+    def current_branch(self) -> str:
+        return self._git("symbolic-ref", "--short", "HEAD").strip()
+
+    def rev(self, ref: str) -> Optional[str]:
+        try:
+            return self._git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}").strip() or None
+        except GitError:
+            return None
+
+    def commit_on_branch(
+        self,
+        branch: str,
+        start: str,
+        write: Callable[[Path], None],
+        paths: Iterable[str],
+        message: str,
+        run_id: str,
+        stage: str,
+    ) -> Tuple[str, bool]:
+        """Commits write()'s changes to branch (created at start if needed) without
+        touching the workspace's own checkout. Returns (branch head, whether it changed).
+
+        write() receives the root of a temporary worktree of the branch.
+        """
+        paths = list(paths)
+        wt = Path(tempfile.mkdtemp(prefix="orchestrator-wt-"))
+        shutil.rmtree(wt)
+        self._git("worktree", "add", "-q", "-B", branch, str(wt), start)
+        try:
+            write(wt)
+            self._git("add", "-A", "--", *paths, cwd=wt)
+            if not self._git("diff", "--cached", "--name-only", "--", *paths, cwd=wt).strip():
+                return self._git("rev-parse", "HEAD", cwd=wt).strip(), False
+            return self._commit(message, run_id, stage, extra=[], cwd=wt), True
+        finally:
+            self._git("worktree", "remove", "--force", str(wt))
+            shutil.rmtree(wt, ignore_errors=True)
+
+    def export(self, ref: str, path: str, dest: Path):
+        """Writes the files under path, as of ref, into dest (keeping path's layout)."""
+        proc = subprocess.run(
+            ["git", "archive", "--format=tar", ref, "--", path],
+            cwd=self.root, capture_output=True,
+        )
+        if proc.returncode != 0:
+            raise GitError(f"git archive {ref} {path} failed: {proc.stderr.decode().strip()}")
+        dest.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
+            tar.extractall(dest, filter="data")
+
+    def merge(self, branch: str, message: str, run_id: str, stage: str) -> Optional[str]:
+        """Merges branch into the checked-out branch (always a merge commit).
+
+        Returns the merge commit, or None if it conflicted (the merge is aborted).
+        """
+        try:
+            self._git(
+                *self._identity(), "merge", "--no-ff", "-q",
+                "-m", self._message(message, run_id, stage), branch,
+            )
+        except GitError:
+            # Only a merge left in progress is a conflict; anything else is a real error.
+            if self.rev("MERGE_HEAD") is None:
+                raise
+            self._git("merge", "--abort")
+            return None
         return self.head()
 
     def external_commits(self, since: Optional[str], paths: Iterable[str]) -> List[Commit]:
