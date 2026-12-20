@@ -1,6 +1,6 @@
 # Design note: developer pull requests in the SDLC workflow
 
-Status: case 1 implemented on branch `developer-prs`; cases 2 and 3 proposed.
+Status: case 1 implemented (commit 54de4eb); cases 2 and 3 proposed.
 
 ## Problem
 
