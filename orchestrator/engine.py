@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Set
 from .forge import APPROVED, CHANGES_REQUESTED, CLOSED, MERGED, Forge, MergeBlocked, MergeConflict, PRStatus, Review
 from .gitrepo import ORCHESTRATOR_EMAIL, ORCHESTRATOR_NAME, Commit, GitError, RunRepo
-from .state import NodeRecord, NodeStatus, StagePR, StateStore, hash_content
+from .state import NodeRecord, NodeStatus, StagePR, StageTask, StateStore, hash_content
 from .workspace import (
     BLOCKED_DIRNAME,
     STAGING_DIRNAME,
@@ -39,6 +39,15 @@ class StageSpec:
     # run's branch. Review replaces requires_hitl: approval merges it, and
     # "changes requested" sends the review back to the agent.
     review: Optional[str] = None
+    # "human": a person does the stage. The engine opens an issue assigning it,
+    # checks each push to the stage's branch with the exit gate, and the work is
+    # reviewed and merged as a PR (review is always "pr"). max_retries doesn't apply.
+    executor: str = "agent"
+    brief: str = ""  # what the person is asked to do (human stages)
+    assignees: List[str] = field(default_factory=list)
+    due_in: Optional[float] = None  # seconds from assignment until it's overdue
+    escalate_to: List[str] = field(default_factory=list)  # mentioned once it's overdue
+    gate_summary: str = ""  # the exit gate in words, for the assignment
     max_retries: int = 2
     entry_gate: Optional[Callable[[str, Dict[str, str]], tuple[bool, str]]] = None
     # (node_id, output, staging_dir) -> (ok, message)
@@ -99,6 +108,8 @@ class OrchestrationEngine:
         workspace_dir: Path,
         forge: Optional[Forge] = None,
         max_review_rounds: int = 3,
+        blocked_issues: bool = True,
+        clock: Callable[[], float] = time.time,
     ):
         self.store = store
         self.stages: Dict[str, StageSpec] = {s.node_id: s for s in stages}
@@ -109,10 +120,19 @@ class OrchestrationEngine:
         self.repo = RunRepo(self.workspace_dir)
         self.forge = forge
         self.max_review_rounds = max_review_rounds
+        # With a forge, a STAGE-BLOCKED reply opens an issue asking a person for help.
+        self.blocked_issues = blocked_issues
+        self.clock = clock  # replaceable in tests (deadlines)
         self._validate_dag()
         reviewed = [s.node_id for s in stages if s.review == "pr"]
         if reviewed and forge is None:
             raise ValueError(f"Stages {reviewed} use review: pr, which needs a forge")
+        human = [s.node_id for s in stages if s.executor == "human"]
+        if human and forge is None:
+            raise ValueError(f"Stages {human} use executor: human, which needs a forge")
+        for spec in stages:
+            if spec.executor == "human":
+                spec.review = "pr"
 
     def _validate_dag(self):
         if REQUEST_ID in self.stages:
@@ -160,8 +180,8 @@ class OrchestrationEngine:
         """Brings the run up to date with the outside world before scheduling stages.
 
         In order: refuses uncommitted artifact edits, pulls the base branch from the
-        forge, acts on PR reviews (merging approved PRs), and records developers'
-        commits. Returns True if any artifact changed, after reloading artifacts
+        forge, checks people's deliveries and issues, acts on PR reviews (merging
+        approved PRs), and records developers' commits. Returns True if any artifact changed, after reloading artifacts
         in place so drift detection sees the new versions.
         """
         uncommitted = self.repo.dirty(spec.artifact_ref for spec in self.stages.values())
@@ -170,6 +190,7 @@ class OrchestrationEngine:
             raise UncommittedChanges(self.workspace_dir, uncommitted)
         if self.forge:
             self.forge.sync_base(self.repo.current_branch())
+        self._sync_tasks(run_id)
         merged = self._sync_reviews(run_id)
         external = self._sync_external_changes(run_id)
         if merged or external:
@@ -240,7 +261,9 @@ class OrchestrationEngine:
                 if spec.dependencies:
                     continue
                 rec = self.store.get_node(run_id, nid)
-                if rec.status in (NodeStatus.COMPLETED, NodeStatus.AWAITING_APPROVAL) and rec.input_hash != expected:
+                if rec.status in (
+                    NodeStatus.COMPLETED, NodeStatus.AWAITING_APPROVAL, NodeStatus.AWAITING_HUMAN
+                ) and rec.input_hash != expected:
                     rec.status = NodeStatus.STALE
                     self.store.upsert_node(rec)
                     changed_nodes.add(nid)
@@ -268,9 +291,11 @@ class OrchestrationEngine:
                     rec = self.store.get_node(run_id, nid)
                     # Failed stages are included: their inputs changed (e.g. a defect they
                     # reported was fixed upstream), so they deserve another attempt.
+                    # An assigned person is told their inputs changed.
                     if rec.status in (
                         NodeStatus.COMPLETED,
                         NodeStatus.AWAITING_APPROVAL,
+                        NodeStatus.AWAITING_HUMAN,
                         NodeStatus.FAILED,
                         NodeStatus.ROLLED_BACK,
                     ):
@@ -281,6 +306,12 @@ class OrchestrationEngine:
 
     def approve_node(self, run_id: str, node_id: str, approver: str):
         spec = self.stages.get(node_id)
+        if spec is not None and spec.executor == "human" and not self._open_pr(run_id, spec):
+            task = self.store.get_task(run_id, node_id)
+            where = f" (assignment #{task.number}: {task.url})" if task and task.state == "OPEN" else ""
+            raise RuntimeError(
+                f"'{node_id}' is done by a person{where}: it's approved by reviewing their pull request"
+            )
         if spec is not None and spec.review == "pr":
             pr = self._open_pr(run_id, spec)
             where = f"PR #{pr.number} ({pr.url})" if pr else "its pull request"
@@ -364,6 +395,8 @@ class OrchestrationEngine:
             if not runnable:
                 if any(r.status == NodeStatus.AWAITING_APPROVAL for r in records.values()):
                     return "AWAITING_APPROVAL"
+                if any(r.status == NodeStatus.AWAITING_HUMAN for r in records.values()):
+                    return "AWAITING_HUMAN"
                 return "BLOCKED_OR_FAILED"
 
             # Execute independent stages concurrently (Parallelism + Sync Barrier)
@@ -468,6 +501,10 @@ class OrchestrationEngine:
                 self.store.emit_event(run_id, "ENTRY_GATE_FAILED", spec.node_id, metadata={"reason": reason})
                 return
 
+        if spec.executor == "human":
+            self._assign_human(run_id, spec, rec, input_ids, upstream_text)
+            return
+
         rec.status = NodeStatus.RUNNING
         rec.input_hash = self._input_hash(upstream_text)
         self.store.upsert_node(rec)
@@ -558,6 +595,7 @@ class OrchestrationEngine:
                         run_id, "NODE_BLOCKED", spec.node_id,
                         metadata={"reason": reason, "kept_files": kept},
                     )
+                    self._report_block(run_id, spec, reason, kept, artifacts)
                     return
                 if target is not None:
                     output = bundle_dir(staging, spec.include, exclude=seeded)
@@ -913,7 +951,8 @@ class OrchestrationEngine:
                 pr.rounds += 1
                 who = ", ".join(r.reviewer for r in blocking)
                 meta = {"number": pr.number, "reviewers": [r.reviewer for r in blocking], "round": pr.rounds}
-                if pr.rounds > self.max_review_rounds:
+                # People revise their own work as often as reviewers ask; agents get a limit.
+                if pr.rounds > self.max_review_rounds and spec.executor != "human":
                     rec.status = NodeStatus.FAILED
                     rec.last_error = (
                         f"Changes requested on PR #{pr.number} by {who} after {self.max_review_rounds} "
@@ -934,10 +973,17 @@ class OrchestrationEngine:
             self.store.upsert_stage_pr(pr)
 
             # FAILED covers "review rounds ran out" when a person then fixes and approves it.
-            if rec.status not in (NodeStatus.AWAITING_APPROVAL, NodeStatus.FAILED) or not self._approvers(status):
+            mergeable = (NodeStatus.AWAITING_APPROVAL, NodeStatus.FAILED)
+            if spec.executor == "human":
+                # Only a delivery whose checks passed, and only the exact commit checked.
+                task = self.store.get_task(run_id, nid)
+                mergeable = (NodeStatus.AWAITING_APPROVAL,) if task and task.checked_head == status.head_sha else ()
+            if rec.status not in mergeable or not self._approvers(status):
                 continue
             try:
-                self.forge.merge(pr.number, f"Merge PR #{pr.number}: {nid} for run {run_id}", nid)
+                self.forge.merge(
+                    pr.number, f"Merge PR #{pr.number}: {nid} for run {run_id}", nid, head=status.head_sha
+                )
             except MergeBlocked as err:
                 # Approved but not mergeable yet: leave the PR open and retry next round.
                 error = f"PR #{pr.number} is approved but could not be merged yet: {err}"
@@ -986,3 +1032,309 @@ class OrchestrationEngine:
             run_id, "PR_MERGED", nid,
             metadata={"number": pr.number, "url": pr.url, "merge_sha": rec.checkpoint_ref, "approvers": approvers},
         )
+        task = self.store.get_task(run_id, nid)
+        if task and task.kind == "assignment" and task.state == "OPEN":
+            self._finish_task(
+                run_id, task, f"Delivered in PR #{pr.number}, merged as `{rec.checkpoint_ref[:10]}` "
+                f"(approved by {approved_by}). The run continues.", "TASK_COMPLETED",
+            )
+
+    # -- people: assigned stages (executor: human) and blocked-stage issues ---------
+
+    def _inputs_list(self, spec: StageSpec, input_ids: List[str]) -> str:
+        lines = []
+        for dep_id in input_ids:
+            ref = REQUEST_FILENAME if dep_id == REQUEST_ID else self.stages[dep_id].artifact_ref
+            lines.append(f"- `{dep_id}`: `{ref}`")
+        return "\n".join(lines) or "- (none)"
+
+    def _assign_human(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, input_ids: List[str], upstream_text: Dict[str, str]
+    ):
+        """Hands a stage to a person: opens the assignment, or updates the open one."""
+        nid = spec.node_id
+        input_hash = self._input_hash(upstream_text)
+        task = self.store.get_task(run_id, nid)
+        if task and task.kind == "assignment" and task.state == "OPEN":
+            self._update_assignment(run_id, spec, rec, task, input_hash)
+            return
+
+        base = self.repo.head()
+        base_branch = self.repo.current_branch()
+        branch = self._branch_name(run_id, nid)
+        self.repo.set_branch(branch, base)
+        self.forge.push_branch(branch, new=True)
+        due_at = self.clock() + spec.due_in if spec.due_in else None
+        who = ", ".join(f"@{a}" for a in spec.assignees) or "whoever picks this up"
+        due = f" It's due by {_utc(due_at)}." if due_at else ""
+        body = (
+            f"Stage `{nid}` of run `{run_id}` is assigned to {who}.{due}\n\n"
+            f"## Brief\n\n{spec.brief.strip() or '(The workflow gives no brief for this stage.)'}\n\n"
+            f"## Inputs\n\nAs of commit `{base[:10]}` on `{base_branch}`:\n{self._inputs_list(spec, input_ids)}\n\n"
+            f"## Deliverable\n\n"
+            f"`{spec.artifact_ref}`, committed to the branch `{branch}` (it starts at `{base[:10]}`).\n\n"
+            f"Each time the branch gets new commits, the orchestrator runs this stage's checks: "
+            f"{spec.gate_summary or 'none are configured'}. The results are posted here and on the pull request. "
+            f"When they pass, the pull request is ready for review; an approval merges it and the run continues. "
+            f"Changes requested in review are posted here too.\n\n"
+            f"Close this issue to hand the stage back: it fails, and `rerun --node {nid}` assigns it again."
+        )
+        ref = self.forge.open_issue(f"[{run_id}] {nid}: {spec.artifact_ref}", body, spec.assignees)
+        self.store.upsert_task(StageTask(
+            run_id, nid, "assignment", ref.number, ref.url, base, branch=branch, due_at=due_at,
+        ))
+        rec.status = NodeStatus.AWAITING_HUMAN
+        rec.input_hash = input_hash
+        rec.attempt = 0
+        rec.last_error = None
+        self.store.upsert_node(rec)
+        self.store.emit_event(run_id, "TASK_ASSIGNED", nid, metadata={
+            "number": ref.number, "url": ref.url, "branch": branch, "base": base,
+            "assignees": spec.assignees, "due_at": due_at,
+        })
+
+    def _update_assignment(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, task: StageTask, input_hash: str
+    ):
+        """The stage re-entered scheduling while a person has it: tell them why."""
+        notes, recheck = [], False
+        pr = self._open_pr(run_id, spec)
+        if pr and pr.pending_feedback:
+            notes.append(pr.pending_feedback + f"\n\nPush your changes to `{task.branch}`.")
+            pr.pending_feedback = None
+            self.store.upsert_stage_pr(pr)
+        if rec.input_hash and rec.input_hash != input_hash:
+            notes.append(
+                f"The stage's inputs changed since it was assigned (now at `{self.repo.head()[:10]}` on "
+                f"`{self.repo.current_branch()}`). Merge `{self.repo.current_branch()}` into `{task.branch}` "
+                f"and update the deliverable if needed; the next push is checked against the new inputs."
+            )
+        if not notes:  # e.g. `rerun`: check the current delivery again
+            recheck = True
+            notes.append("A re-run was requested: the latest commit on the branch is checked again.")
+        self.forge.comment_issue(task.number, "\n\n".join(notes))
+        if recheck:
+            task.checked_head = None
+            self.store.upsert_task(task)
+        rec.status = NodeStatus.AWAITING_HUMAN
+        rec.input_hash = input_hash
+        self.store.upsert_node(rec)
+        self.store.emit_event(run_id, "TASK_UPDATED", spec.node_id, metadata={"number": task.number})
+
+    def _sync_tasks(self, run_id: str):
+        """Checks people's deliveries, deadlines, and issues closed on the forge."""
+        if not self.forge:
+            return
+        for nid, spec in self.stages.items():
+            task = self.store.get_task(run_id, nid)
+            if task is None or task.state != "OPEN":
+                continue
+            rec = self.store.get_node(run_id, nid)
+            if task.kind == "blocked":
+                self._sync_blocked(run_id, spec, rec, task)
+            else:
+                self._sync_assignment(run_id, spec, rec, task)
+
+    def _sync_assignment(self, run_id: str, spec: StageSpec, rec: NodeRecord, task: StageTask):
+        nid = spec.node_id
+        pr = self._open_pr(run_id, spec)
+        if self.forge.issue_state(task.number) == CLOSED:
+            if pr and self.forge.status(pr.number).state == MERGED:
+                return  # delivered; _sync_reviews completes the stage this round
+            task.state = CLOSED
+            self.store.upsert_task(task)
+            if pr:
+                self.forge.close(pr.number, f"Assignment #{task.number} was closed, so this delivery is withdrawn.")
+                pr.state = CLOSED
+                self.store.upsert_stage_pr(pr)
+            rec.status = NodeStatus.FAILED
+            rec.last_error = (
+                f"Assignment #{task.number} was closed without a delivery; rerun --node {nid} to assign it again"
+            )
+            self.store.upsert_node(rec)
+            self.store.emit_event(run_id, "TASK_CLOSED", nid, metadata={"number": task.number})
+            return
+        if rec.status not in (NodeStatus.AWAITING_HUMAN, NodeStatus.AWAITING_APPROVAL):
+            return
+
+        self.forge.fetch_branch(task.branch)
+        head = self.repo.rev(task.branch)
+        if head and head not in (task.checked_head, task.base_sha):
+            self._check_delivery(run_id, spec, rec, task, pr, head)
+
+        if (
+            rec.status == NodeStatus.AWAITING_HUMAN and task.due_at and not task.escalated
+            and self.clock() > task.due_at
+        ):
+            who = " ".join(f"@{p}" for p in (spec.escalate_to or spec.assignees))
+            self.forge.comment_issue(task.number, (
+                f"{who} This assignment was due by {_utc(task.due_at)} and has no delivery that passes "
+                f"its checks yet. Please follow up, or reassign it."
+            ).strip())
+            task.escalated = 1
+            self.store.upsert_task(task)
+            self.store.emit_event(run_id, "TASK_OVERDUE", nid, metadata={
+                "number": task.number, "due_at": task.due_at, "escalated_to": spec.escalate_to or spec.assignees,
+            })
+
+    def _check_delivery(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, task: StageTask, pr: Optional[StagePR], head: str
+    ):
+        """Runs the stage's checks on a person's latest commit and posts the result."""
+        nid = spec.node_id
+        ok, message, output = self._run_delivery_checks(spec, head)
+        commit = self.repo.head_commit(head)
+        task.checked_head = head
+        self.store.upsert_task(task)
+        rec.attempt += 1  # deliveries checked
+
+        if pr is None:
+            ref = self.forge.find_pr(task.branch) or self.forge.open_pr(
+                task.branch, self.repo.current_branch(), f"[{run_id}] {nid}: {spec.artifact_ref}",
+                f"Delivers assignment #{task.number} ({task.url}): stage `{nid}` of run `{run_id}`.\n\n"
+                f"The orchestrator checks each new commit on this branch and posts the result as the "
+                f"`orchestrator/exit-gate` status. Approve to merge once it passes; request changes to "
+                f"send the author back to work.",
+            )
+            pr = StagePR(run_id, nid, ref.number, ref.url, task.branch, base_sha=task.base_sha, head_sha=head)
+            self.store.emit_event(run_id, "PR_OPENED", nid, metadata={"number": ref.number, "url": ref.url, "head": head})
+        pr.head_sha = head
+        self.store.upsert_stage_pr(pr)
+        self.forge.set_check(pr.number, head, ok, ("Checks passed" if ok else f"Checks failed: {message}")[:140])
+
+        meta = {"number": pr.number, "head": head, "author": commit.author, "ok": ok, "message": message}
+        if ok:
+            rec.status = NodeStatus.AWAITING_APPROVAL
+            rec.output_hash = hash_content(output)
+            rec.last_error = None
+            self.forge.comment_issue(
+                task.number, f"Checks passed on `{head[:10]}` ({commit.author}). PR #{pr.number} is ready for review."
+            )
+            self.store.emit_event(run_id, "DELIVERY_CHECKS_PASSED", nid, metadata=meta)
+            self.store.emit_event(run_id, "HITL_CHECKPOINT_PAUSED", nid, metadata=meta)
+        else:
+            rec.status = NodeStatus.AWAITING_HUMAN
+            rec.last_error = f"Checks failed on {head[:10]}: {message}"
+            text = f"Checks failed on `{head[:10]}` ({commit.author}):\n\n{message}\n\nPush a fix to `{task.branch}`."
+            self.forge.comment_issue(task.number, text)
+            self.forge.comment(pr.number, text)
+            self.store.emit_event(run_id, "DELIVERY_CHECKS_FAILED", nid, metadata=meta)
+        self.store.upsert_node(rec)
+
+    def _run_delivery_checks(self, spec: StageSpec, head: str) -> tuple[bool, str, str]:
+        """The checks an agent's attempt gets (policy guard, exit gate), on a commit.
+
+        The commit's files are laid out as the agent's working folder would be:
+        the stage's own files, plus seed_from dependencies' files beside them.
+        Returns (ok, message, output).
+        """
+        root = self.workspace_dir / STAGING_DIRNAME / spec.node_id
+        shutil.rmtree(root, ignore_errors=True)
+        export, work = root / "export", root / "work"
+        work.mkdir(parents=True)
+        try:
+            if spec.artifact_dir:
+                try:
+                    self.repo.export(head, spec.artifact_dir, export)
+                except GitError:
+                    return False, f"No files under {spec.artifact_ref} on the branch", ""
+                copy_files(export / spec.artifact_dir, work, spec.include)
+                output = bundle_dir(work, spec.include)
+                seeded: Dict[str, str] = {}
+                for dep_id in spec.seed_from:
+                    dep = self.stages[dep_id]
+                    try:
+                        self.repo.export(head, dep.artifact_dir, export)
+                    except GitError:
+                        continue
+                    for path in list_files(export / dep.artifact_dir, dep.include):
+                        rel = path.relative_to(export / dep.artifact_dir)
+                        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(path, work / rel)
+                        seeded[rel.as_posix()] = file_digest(work / rel)
+                if not output:
+                    return False, f"No files matching {spec.include} under {spec.artifact_ref}", ""
+            else:
+                try:
+                    self.repo.export(head, spec.artifact_path, export)
+                except GitError:
+                    return False, f"{spec.artifact_path} is not on the branch", ""
+                output = (export / spec.artifact_path).read_text(encoding="utf-8")
+            ok, msg = self.policy_guard(spec.node_id, output)
+            if not ok:
+                return False, f"Policy violation: {msg}", output
+            if spec.exit_gate:
+                ok, msg = spec.exit_gate(spec.node_id, output, work)
+                if not ok:
+                    return False, f"Exit gate failed: {msg}", output
+            return True, "Passed", output
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def _finish_task(self, run_id: str, task: StageTask, comment: str, event: str, metadata: Optional[dict] = None):
+        if self.forge.issue_state(task.number) == CLOSED:
+            self.forge.comment_issue(task.number, comment)
+        else:
+            self.forge.close_issue(task.number, comment)
+        task.state = "DONE"
+        self.store.upsert_task(task)
+        self.store.emit_event(run_id, event, task.node_id, metadata={"number": task.number, **(metadata or {})})
+
+    def _report_block(
+        self, run_id: str, spec: StageSpec, reason: str, kept: Optional[str], artifacts: Dict[str, str]
+    ):
+        """Asks a person for help with a blocked stage, on a new or the existing issue."""
+        if not (self.forge and self.blocked_issues):
+            return
+        nid = spec.node_id
+        files = f"Working files from the attempt are kept in `{kept}` in the run workspace.\n\n" if kept else ""
+        task = self.store.get_task(run_id, nid)
+        if task and task.kind == "blocked" and task.state == "OPEN":
+            self.forge.comment_issue(task.number, f"Re-ran, and blocked again:\n\n> {reason}\n\n{files}".strip())
+            task.reason = reason
+            self.store.upsert_task(task)
+            self.store.emit_event(run_id, "BLOCKED_ISSUE_UPDATED", nid, metadata={"number": task.number, "reason": reason})
+            return
+        base = self.repo.head()
+        body = (
+            f"The agent for stage `{nid}` of run `{run_id}` stopped and asked for help:\n\n> {reason}\n\n"
+            f"{files}"
+            f"Its inputs, as of commit `{base[:10]}` on `{self.repo.current_branch()}`:\n"
+            f"{self._inputs_list(spec, self._input_ids(spec, artifacts))}\n\n"
+            f"## How this gets resolved\n\n"
+            f"Fix whatever is wrong in the inputs and commit it, directly or through a pull request. "
+            f"The orchestrator records your commit under your name, re-runs `{nid}`, and closes this issue "
+            f"once the stage gets past the block. If it blocks again, the new reason is posted here."
+        )
+        ref = self.forge.open_issue(f"[{run_id}] {nid} is blocked: {reason[:80]}", body, [])
+        self.store.upsert_task(StageTask(run_id, nid, "blocked", ref.number, ref.url, base, reason=reason))
+        self.store.emit_event(run_id, "BLOCKED_ISSUE_OPENED", nid, metadata={
+            "number": ref.number, "url": ref.url, "reason": reason,
+        })
+
+    def _sync_blocked(self, run_id: str, spec: StageSpec, rec: NodeRecord, task: StageTask):
+        nid = spec.node_id
+        if rec.status in (NodeStatus.COMPLETED, NodeStatus.AWAITING_APPROVAL):
+            # Got past the block: name the commits that did it.
+            paths = [REQUEST_FILENAME] + [s.artifact_ref for s in self.stages.values()]
+            fixes = self.repo.external_commits(task.base_sha, paths) if task.base_sha else []
+            listed = "\n".join(f"- `{c.sha[:10]}` {c.author}: {c.subject}" for c in fixes) or (
+                "- (no commits by people; it passed on a re-run)"
+            )
+            state = "passed its checks and awaits approval" if rec.status == NodeStatus.AWAITING_APPROVAL else "completed"
+            self._finish_task(
+                run_id, task,
+                f"Resolved: `{nid}` re-ran and {state} (at `{(rec.checkpoint_ref or self.repo.head())[:10]}`).\n\n"
+                f"Changes since it blocked:\n{listed}",
+                "BLOCK_RESOLVED", {"fixes": [c.to_dict() for c in fixes]},
+            )
+            return
+        if self.forge.issue_state(task.number) == CLOSED:
+            # Closed by a person while still blocked: they've dismissed it. The stage stays failed.
+            task.state = CLOSED
+            self.store.upsert_task(task)
+            self.store.emit_event(run_id, "BLOCKED_ISSUE_CLOSED", nid, metadata={"number": task.number})
+
+
+def _utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))

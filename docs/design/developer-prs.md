@@ -1,6 +1,6 @@
 # Design note: developer pull requests in the SDLC workflow
 
-Status: case 1 implemented (commit 54de4eb); case 2 implemented; case 3 proposed.
+Status: case 1 implemented (commit 54de4eb); case 2 implemented (commits bba5488, 03292d5); case 3 implemented.
 
 ## Problem
 
@@ -190,25 +190,82 @@ conflicts, including a transient "Base branch was modified" just after a push.
 Those now leave the PR open (`PR_MERGE_BLOCKED`) and are retried; only a refusal
 while GitHub reports the PR as `CONFLICTING` supersedes it.
 
-## Case 3: a developer is the executor for a stage (proposed)
+## Case 3: a developer is the executor for a stage (implemented)
 
-`executor: human` in the YAML hands a stage to a person.
+Two parts: a stage a person does instead of an agent, and the "STAGE-BLOCKED →
+issue" hybrid, where a blocked agent asks people for help.
 
-- The engine opens an issue (or draft PR) containing the rendered prompt and
-  the input file list, and sets a new status `AWAITING_HUMAN`.
-- The stage's exit gate runs as CI on the developer's PR; merge completes it.
-- `max_retries` has no meaning; the stage needs a deadline (`due_in: 3d`) and an
-  escalation path instead.
+### Decisions
 
-A useful hybrid: when an agent stage returns `STAGE-BLOCKED`, the engine opens
-an issue for a person with the blocked reason and the kept working files. The
-developer's fix arrives through case 1 and re-runs the blocked stage. This is
-the QA-1/QA-2 loop from `live-test-001` with no manual steps.
+- **A human stage is case 2 with a person as the author.** The assignment is an
+  issue, the work arrives on the stage's branch, and from the first delivery on
+  it's a PR reviewed and merged exactly like an agent's. The engine contributes
+  what CI would: it runs the stage's exit gate on each push.
+- **Issue first, then PR.** The note proposed "an issue (or draft PR)". GitHub
+  won't open a PR with no commits, and the brief needs a home before there's
+  work, so the issue carries the assignment and the PR is opened on the first
+  push (or the person's own PR from that branch is adopted).
+- **New status `AWAITING_HUMAN`**, distinct from `AWAITING_APPROVAL`: one waits
+  for work, the other for a review. `run` returns `AWAITING_HUMAN` when that's
+  all that's left.
+- **Deadlines escalate, they don't fail.** Past `due_in`, `escalate_to` is
+  mentioned on the issue once. Failing a stage because a person is late would
+  only add a `rerun` for them to do.
+- **Blocked issues are on by default** whenever there's a forge
+  (`workflow.review.blocked_issues`).
+- **Issues and PRs share numbering on the local forge**, as on GitHub, so
+  "issue #1, PR #2" reads the same in either.
+
+### Rules
+
+1. **Assignment.** When a human stage becomes ready, the engine points
+   `orchestrator/<run-id>/<stage>` at the base branch's HEAD, pushes it, and opens
+   an issue with the brief (`brief:`, or the agent prompt), the inputs at that
+   commit, the deliverable, the checks in words, and the due date.
+2. **Each new commit on the branch is checked**: policy guard and exit gate, on
+   the commit's files laid out as an agent's working folder (with `seed_from`
+   files). The result is the `orchestrator/exit-gate` status plus a comment.
+   Passing → `AWAITING_APPROVAL`; failing → `AWAITING_HUMAN` with the reason.
+3. **Only the checked commit merges.** An approval counts only for the commit
+   the checks ran on, and the merge is pinned to it (`--match-head-commit` on
+   GitHub), so a push after approval needs checking and approving again. Case 2
+   stages also merge pinned to the approved head now.
+4. **Review goes back to the person.** Changes requested are posted on the issue
+   and the stage returns to `AWAITING_HUMAN`; `max_rounds` doesn't apply.
+5. **Authorship** comes from case 1: when the PR merges, the person's commits are
+   recorded as external changes under their name, and the approver is written to
+   the lineage row of the merged commit.
+6. **Inputs changing** while assigned adds a comment asking the person to merge
+   the base branch; the next push is checked against the new inputs.
+7. **Closing the assignment** without a delivery fails the stage and closes any
+   open PR; `rerun` assigns it again with a new issue.
+8. **Blocked → issue.** A `STAGE-BLOCKED` reply opens an issue with the reason,
+   the kept working files, and the inputs' commit; blocking again comments on the
+   same issue. When the stage later passes (re-run by case 1's drift detection
+   after someone commits a fix), the engine closes the issue, naming the commits
+   and authors since the block. Closing it by hand dismisses it.
+
+This is the QA-1/QA-2 loop from `live-test-001` with no manual steps: the tester
+blocks, an issue says why, a developer commits the fix, the tester re-runs, and
+the issue closes with the fix credited.
+
+### Not built
+
+- **Taking over a blocked stage.** A person could be offered the stage itself
+  (seeded with the agent's kept files) instead of fixing an input. The pieces
+  exist (rule 1 with a different seed), but there's no command for it.
+- **Reassignment.** Changing assignees means editing the YAML and closing the
+  issue, then `rerun`; there's no `task reassign`.
+- **Calendars and working hours.** `due_in` is wall-clock time.
+- **GitHub for every path.** Run against GitHub: assignment, escalation,
+  failing and passing checks, a person merging, and a blocked issue closing
+  itself. Tested on the local forge only: closing an assignment, adopting the
+  person's own PR, and requested changes on a human stage (GitHub refuses
+  reviews from a PR's author, and the orchestrator ran as the same account).
 
 ## Rollout
 
 1. Case 1 — fixes the audit gap and the overwrite hazard; no external services. Done.
 2. Case 2 — replaces promote and approve with the forge for opted-in stages. Done,
    except a verified bot identity and a separate orchestrator account on GitHub.
-3. Case 3 — when a stage genuinely needs a person; the STAGE-BLOCKED → issue
-   hybrid can come first, as it reuses case 1.
+3. Case 3 — a stage done by a person, and blocked agents asking for help. Done.

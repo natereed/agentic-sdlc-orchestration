@@ -9,6 +9,34 @@ import yaml
 
 from .engine import StageSpec
 
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([mhdw])\s*$")
+DURATION_UNITS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def parse_duration(value, where: str) -> Optional[float]:
+    """'90m', '12h', '3d', '1w' -> seconds."""
+    if value is None:
+        return None
+    match = DURATION_RE.match(str(value))
+    if not match:
+        raise ValueError(f"{where}: expected a duration like '12h' or '3d', not {value!r}")
+    return float(match.group(1)) * DURATION_UNITS[match.group(2)]
+
+
+def describe_gate(cfg: dict) -> str:
+    """The exit gate in words, for a person doing the stage."""
+    parts = []
+    if cfg.get("min_length"):
+        parts.append(f"at least {cfg['min_length']} characters")
+    parts += [f"contains `{t}`" for t in cfg.get("must_contain", [])]
+    parts += [f"a line matches `{p}`" for p in cfg.get("must_match", [])]
+    parts += [f"JSON field `{k}` is `{json.dumps(v)}`" for k, v in (cfg.get("json_fields") or {}).items()]
+    parts += [f"file `{f}` exists" for f in cfg.get("required_files", [])]
+    if cfg.get("shell_check"):
+        parts.append(f"`{cfg['shell_check']}` succeeds")
+    parts += [f"its output doesn't match `{p}`" for p in cfg.get("shell_check_forbid", [])]
+    return "; ".join(parts)
+
 
 def load_workflow_from_yaml(
     yaml_path: str, workspace_dir: Path
@@ -49,12 +77,20 @@ def load_workflow_from_yaml(
         review = item.get("review")
         if review not in (None, "pr"):
             raise ValueError(f"Stage '{nid}': review must be 'pr' (or omitted), not {review!r}")
+        executor = item.get("executor", "agent")
+        if executor not in ("agent", "human"):
+            raise ValueError(f"Stage '{nid}': executor must be 'agent' or 'human', not {executor!r}")
+        human_keys = [k for k in ("assignees", "due_in", "escalate_to", "brief") if k in item]
+        if executor == "agent" and human_keys:
+            raise ValueError(f"Stage '{nid}': {human_keys} only apply to executor: human")
+        if executor == "human" and item.get("requires_hitl"):
+            raise ValueError(f"Stage '{nid}': a human stage is approved by reviewing its PR; drop requires_hitl")
         gate_cfg = item.get("exit_gate", {})
         agent_configs[nid] = item.get("agent", {})
         # Upstream artifacts are passed as file paths, so a stage with dependencies
         # must be able to read them. (An empty list means Claude's default tools.)
         tools = agent_configs[nid].get("allowed_tools", [])
-        if item.get("dependencies") and tools and "Read" not in tools:
+        if executor == "agent" and item.get("dependencies") and tools and "Read" not in tools:
             raise ValueError(
                 f"Stage '{nid}' has dependencies but its allowed_tools lack 'Read', "
                 f"so it couldn't open its upstream files"
@@ -143,7 +179,13 @@ def load_workflow_from_yaml(
                 include=include,
                 seed_from=seed_from,
                 requires_hitl=item.get("requires_hitl", False),
-                review=review,
+                review="pr" if executor == "human" else review,
+                executor=executor,
+                brief=item.get("brief") or agent_configs[nid].get("prompt_template", ""),
+                assignees=list(item.get("assignees", [])),
+                due_in=parse_duration(item.get("due_in"), f"Stage '{nid}' due_in"),
+                escalate_to=list(item.get("escalate_to", [])),
+                gate_summary=describe_gate(gate_cfg),
                 max_retries=item.get("max_retries", 2),
                 exit_gate=make_exit_gate(gate_cfg, artifact_file) if gate_cfg else None,
             )
@@ -152,7 +194,7 @@ def load_workflow_from_yaml(
     return stages, agent_configs, yaml_policy_guard
 
 
-REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3}
+REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3, "blocked_issues": True}
 
 
 def load_review_config(yaml_path: str) -> dict:
@@ -163,6 +205,7 @@ def load_review_config(yaml_path: str) -> dict:
         forge: local        # local (PRs in the state DB) or github (gh CLI + git remote)
         remote: origin      # github only: the workspace's remote
         max_rounds: 3       # change requests per PR before the stage fails
+        blocked_issues: true  # open an issue when an agent replies STAGE-BLOCKED
     """
     raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
     config = {**REVIEW_DEFAULTS, **(raw.get("workflow", {}).get("review") or {})}
@@ -170,4 +213,6 @@ def load_review_config(yaml_path: str) -> dict:
         raise ValueError(f"workflow.review.forge must be 'local' or 'github', not {config['forge']!r}")
     if not isinstance(config["max_rounds"], int) or config["max_rounds"] < 1:
         raise ValueError("workflow.review.max_rounds must be a positive integer")
+    if not isinstance(config["blocked_issues"], bool):
+        raise ValueError("workflow.review.blocked_issues must be true or false")
     return config

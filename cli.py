@@ -290,23 +290,23 @@ def build_engine(store: StateStore, workflow_path: str, run_id: str, live: bool)
     run_dir = WORKSPACE_DIR / run_id
     stages, agent_configs, policy_guard = load_workflow_from_yaml(workflow_path, run_dir)
     review = load_review_config(workflow_path)
-    forge = (
-        make_forge(review, store.conn, run_dir, run_id) if any(s.review == "pr" for s in stages) else None
-    )
+    # PR stages and human stages need a forge; so do issues for blocked stages.
+    needs_forge = review["blocked_issues"] or any(s.review == "pr" or s.executor == "human" for s in stages)
+    forge = make_forge(review, store.conn, run_dir, run_id) if needs_forge else None
     if live:
         executor = functools.partial(live_claude_executor, agent_configs=agent_configs)
     else:
         executor = SimulatedClaudeExecutor()
     engine = OrchestrationEngine(
         store, stages, executor, policy_guard, workspace_dir=run_dir,
-        forge=forge, max_review_rounds=review["max_rounds"],
+        forge=forge, max_review_rounds=review["max_rounds"], blocked_issues=review["blocked_issues"],
     )
     return engine, stages
 
 
 def local_forge(store: StateStore, workflow_path: str, run_id: str) -> LocalForge:
     if load_review_config(workflow_path)["forge"] != "local":
-        sys.exit("This workflow's PRs are on GitHub: review them there.")
+        sys.exit("This workflow's PRs and issues are on GitHub: use them there.")
     return LocalForge(store.conn, RunRepo(WORKSPACE_DIR / run_id), run_id)
 
 
@@ -349,6 +349,61 @@ def print_status(store: StateStore, run_id: str, stages: List[StageSpec]):
         pr = store.get_stage_pr(run_id, stage.node_id) if stage.review == "pr" else None
         if pr and pr.state == "OPEN" and rec.status.value == "AWAITING_APPROVAL":
             print(f"  └─ PR #{pr.number} awaiting review: {pr.url}")
+        task = store.get_task(run_id, stage.node_id)
+        if task and task.state == "OPEN" and task.kind == "assignment" and rec.status.value == "AWAITING_HUMAN":
+            who = ", ".join(stage.assignees) or "unassigned"
+            due = f", due {time.strftime('%Y-%m-%d %H:%M', time.localtime(task.due_at))}" if task.due_at else ""
+            overdue = " (overdue)" if task.escalated else ""
+            print(f"  └─ assigned to {who}{due}{overdue}: issue #{task.number} {task.url}")
+            print(f"     deliver on branch {task.branch}" + (f"; {rec.last_error}" if rec.last_error else ""))
+        if task and task.state == "OPEN" and task.kind == "blocked":
+            print(f"  └─ asked for help in issue #{task.number}: {task.url}")
+
+
+def print_tasks(store: StateStore, run_id: str):
+    tasks = store.list_tasks(run_id)
+    if not tasks:
+        print("No assignments or blocked-stage issues.")
+    for t in tasks:
+        kind = "assigned" if t.kind == "assignment" else "blocked"
+        extra = f"  branch {t.branch}" if t.branch else f"  {t.reason[:70]}" if t.reason else ""
+        print(f"#{t.number:<3} {t.state:<6} {kind:<9} {t.node_id:<18} {t.url}{extra}")
+
+
+def print_task(forge: LocalForge, store: StateStore, run_id: str, node: str):
+    task = store.get_task(run_id, node)
+    if task is None:
+        sys.exit(f"'{node}' has no assignment or blocked-stage issue in {run_id}.")
+    issue = forge.get_issue(task.number)
+    print(f"Issue #{task.number}: {issue['title']}\nState: {issue['state']}"
+          + (f"   Assignees: {issue['assignees']}" if issue["assignees"] else "") + "\n")
+    print(issue["body"] or "")
+    print("--- activity ---")
+    for a in forge.activity(task.number):
+        print(f"{a['created_at'][:19]}  {a['kind']} by {a['actor']}")
+        for line in (a["body"] or "").strip().splitlines()[:12]:
+            print(f"    {line}")
+
+
+def checkout_task(store: StateStore, workflow_path: str, run_id: str, node: str, path: str):
+    """Gives a person a working copy of their assignment's branch."""
+    task = store.get_task(run_id, node)
+    if task is None or task.kind != "assignment" or task.state != "OPEN":
+        sys.exit(f"'{node}' has no open assignment in {run_id}.")
+    run_dir = WORKSPACE_DIR / run_id
+    review = load_review_config(workflow_path)
+    if review["forge"] == "github":
+        remote = RunRepo(run_dir)._git("remote", "get-url", review["remote"]).strip()
+        print(f"The assignment is on GitHub ({task.url}). Work in your own clone:\n"
+              f"  git clone {remote} && cd <repo> && git switch {task.branch}\n"
+              f"Commit there and push; the orchestrator checks each push on its next run.")
+        return
+    RunRepo(run_dir)._git("worktree", "add", "-q", str(Path(path).resolve()), task.branch)
+    workflow = f" --workflow {workflow_path}" if workflow_path != DEFAULT_WORKFLOW else ""
+    print(f"Checked out {task.branch} at {path}. Commit your work there (no push needed), then:\n"
+          f"  python cli.py run{workflow} --run-id {run_id}\n"
+          f"to have it checked. When it's merged, remove the checkout with:\n"
+          f"  git -C {run_dir} worktree remove {path}")
 
 
 def print_history(store: StateStore, run_id: str, node: Optional[str] = None):
@@ -481,6 +536,161 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
         print(f"  [{r['event_type']:<22}] node={str(r['node_id']):<18} meta={r['metadata'][:110]}")
 
 
+class PeopleDemoExecutor(SimulatedClaudeExecutor):
+    """The simulator, plus a tester that blocks when a threat-model mitigation is missing."""
+
+    async def __call__(self, spec, upstream_ctx, feedback, staging_dir):
+        if spec.node_id == "testing":
+            handler = staging_dir / "webhooks" / "handler.py"
+            if "verify_signature" not in handler.read_text(encoding="utf-8"):
+                return (
+                    "STAGE-BLOCKED: Mitigation M-1 (reject unsigned or forged webhooks) is not implemented: "
+                    "webhooks/handler.py:4 handle_webhook() never checks X-Signature. Reproduce: "
+                    "handle_webhook('e1', {}) is accepted with no signature at all.",
+                    "Blocked: threat model mitigation M-1 missing from the implementation.",
+                )
+            (staging_dir / "tests").mkdir(exist_ok=True)
+            (staging_dir / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (staging_dir / "tests" / "test_qa_mitigations.py").write_text(
+                "import hashlib\nimport hmac\nimport unittest\n\n"
+                "from webhooks.handler import SECRET, handle_webhook\n\n\n"
+                "def sign(body: bytes) -> str:\n"
+                "    return hmac.new(SECRET, body, hashlib.sha256).hexdigest()\n\n\n"
+                "class Mitigations(unittest.TestCase):\n"
+                "    def test_m1_rejects_unsigned_and_forged(self):\n"
+                "        self.assertEqual(handle_webhook('m1-a', {}, b'{}', '')['status'], 'rejected')\n"
+                "        self.assertEqual(handle_webhook('m1-b', {}, b'{}', 'forged')['status'], 'rejected')\n\n"
+                "    def test_m2_duplicate_not_reprocessed(self):\n"
+                "        body = b'{}'\n"
+                "        self.assertEqual(handle_webhook('m2', {}, body, sign(body))['status'], 'accepted')\n"
+                "        self.assertEqual(handle_webhook('m2', {}, body, sign(body))['status'], 'duplicate')\n",
+                encoding="utf-8",
+            )
+            (staging_dir / "test_report.txt").write_text(
+                "M-1: unsigned and forged requests rejected. M-2: duplicates acknowledged, not reprocessed. "
+                "2 passed, 0 failed.\n", encoding="utf-8",
+            )
+            return "Added tests/test_qa_mitigations.py and test_report.txt.", "One test per threat-model mitigation."
+        return await super().__call__(spec, upstream_ctx, feedback, staging_dir)
+
+
+THREAT_MODEL_DRAFT = """# Threat model: webhook ingestion
+
+## Assets
+- The audit trail of received events.
+
+## Threats
+- Spoofing: anyone can POST forged events.
+- Repudiation: duplicate deliveries muddy the audit trail.
+"""
+
+THREAT_MODEL_FINAL = THREAT_MODEL_DRAFT + """
+## Mitigations
+- M-1: Verify an HMAC-SHA256 signature (X-Signature) on every request; reject unsigned or forged ones.
+- M-2: Deduplicate by X-Event-ID before processing.
+"""
+
+SIGNED_HANDLER = """import hashlib
+import hmac
+
+from .dedupe import first_time
+
+SECRET = b"rotate-me"
+
+
+def verify_signature(body: bytes, signature: str) -> bool:
+    # M-1: reject unsigned or forged requests.
+    expected = hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature or "")
+
+
+def handle_webhook(event_id: str, payload: dict, body: bytes = b"", signature: str = "") -> dict:
+    if not verify_signature(body, signature):
+        return {'status': 'rejected', 'id': event_id}
+    status = 'accepted' if first_time(event_id) else 'duplicate'  # M-2
+    return {'status': status, 'id': event_id}
+"""
+
+
+async def run_people_demo(workflow_path: str = "workflows/sdlc-threat-model.yaml"):
+    """Case 3: a stage done by a person, and a blocked agent asking people for help."""
+    run_id = "demo-people-001"
+    db_file = ".orchestrator/demo_people_state.db"
+    if os.path.exists(db_file):
+        os.remove(db_file)
+    run_dir = WORKSPACE_DIR / run_id
+    shutil.rmtree(run_dir, ignore_errors=True)
+    checkout = Path(".orchestrator/checkouts") / run_id / "threat_model"
+    shutil.rmtree(checkout, ignore_errors=True)
+    save_request(run_id, WEBHOOK_REQUEST)
+
+    store = StateStore(db_file)
+    engine, stages = build_engine(store, workflow_path, run_id, live=False)
+    engine.executor = PeopleDemoExecutor()
+    forge = engine.forge
+    clock_offset = [0.0]
+    engine.clock = lambda: time.time() + clock_offset[0]
+
+    async def step(title: str):
+        print(f"\n=== {title} ===")
+        status = await engine.run(run_id)
+        print(f"Workflow State: {status}")
+        print_status(store, run_id, stages)
+
+    def engineer_commits(text: str, message: str):
+        (checkout / "threat-model.md").write_text(text, encoding="utf-8")
+        commit_as_developer(checkout, "threat-model.md", "Sam Security <sam@company.com>", message)
+
+    await step("STEP 1: Requirements Done -> Threat Model Assigned to a Person (Issue #1)")
+    print()
+    print_task(forge, store, run_id, "threat_model")
+
+    clock_offset[0] = 3 * 86400
+    await step("STEP 2: Three Days Later, No Delivery -> Overdue, Escalated to @security-lead")
+
+    print("\n=== STEP 3: The Engineer Checks Out the Branch and Pushes a Draft Without Mitigations ===")
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    RunRepo(run_dir)._git("worktree", "add", "-q", str(checkout.resolve()), "orchestrator/demo-people-001/threat_model")
+    engineer_commits(THREAT_MODEL_DRAFT, "Draft threat model")
+    await step("STEP 3: Checks Fail on the Draft -> Stays With the Engineer; PR #2 Shows the Failing Check")
+
+    engineer_commits(THREAT_MODEL_FINAL, "Add mitigations M-1 and M-2")
+    await step("STEP 4: Mitigations Added -> Checks Pass, PR #2 Ready for Review")
+
+    forge.submit_review(store.get_stage_pr(run_id, "threat_model").number, "security-lead@company.com",
+                        APPROVED, "Covers what we need.")
+    await step("STEP 5: Threat Model Approved -> Merged, Issue #1 Closed; Implementation Opens PR #3")
+
+    forge.submit_review(store.get_stage_pr(run_id, "implementation").number, "staff-engineer@company.com",
+                        APPROVED, "LGTM.")
+    await step("STEP 6: Implementation Merged -> Testing Finds M-1 Missing and Blocks (Issue #4)")
+    print()
+    print_task(forge, store, run_id, "testing")
+
+    print("\n=== STEP 7: A Developer Commits the Missing Signature Check (PR #51) ===")
+    handler = run_dir / "src" / "webhooks" / "handler.py"
+    handler.write_text(SIGNED_HANDLER, encoding="utf-8")
+    commit_as_developer(run_dir, "src/webhooks/handler.py", "Demo Developer <dev@company.com>",
+                        "Verify webhook signatures, threat model M-1 (#51)")
+    await step("STEP 7: Fix Recorded -> Testing Re-Runs and Passes; Issue #4 Closes Itself")
+    print()
+    print_tasks(store, run_id)
+
+    print("\n=== STEP 8: Who Did What ===")
+    print_history(store, run_id)
+
+    print("\n=== STEP 9: Audit Events for People ===")
+    rows = store.conn.execute(
+        "SELECT node_id, event_type, metadata FROM audit_events WHERE run_id = ? AND event_type IN "
+        "('TASK_ASSIGNED','TASK_OVERDUE','DELIVERY_CHECKS_FAILED','DELIVERY_CHECKS_PASSED','TASK_COMPLETED',"
+        "'BLOCKED_ISSUE_OPENED','BLOCK_RESOLVED','EXTERNAL_CHANGE','PR_MERGED') ORDER BY id",
+        (run_id,),
+    ).fetchall()
+    for r in rows:
+        print(f"  [{r['event_type']:<22}] node={str(r['node_id']):<15} meta={r['metadata'][:100]}")
+    RunRepo(run_dir)._git("worktree", "remove", "--force", str(checkout.resolve()))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Agentic SDLC Orchestration CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -527,6 +737,22 @@ def main():
             sp.add_argument("--live", action="store_true", help="Continue with real claude CLI instead of simulator")
         if name == "close":
             sp.add_argument("--by", default="human-reviewer")
+    p_task = sub.add_parser("task", help="Stages assigned to people, and issues for blocked stages")
+    task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
+    for name, help_text in (("list", "List the run's assignments and blocked-stage issues"),
+                            ("show", "Show a stage's issue and its activity (local forge)"),
+                            ("checkout", "Check out an assignment's branch to work on it"),
+                            ("close", "Close a stage's issue (local forge): hands an assignment back")):
+        sp = task_sub.add_parser(name, help=help_text)
+        sp.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+        sp.add_argument("--run-id", default="run-001")
+        if name != "list":
+            sp.add_argument("--node", required=True)
+        if name == "checkout":
+            sp.add_argument("--path", required=True, help="Where to put the working copy")
+        if name == "close":
+            sp.add_argument("--by", default="human-reviewer")
+            sp.add_argument("--comment", default="")
     p_hist = sub.add_parser("history", help="Show who changed each artifact: agent attempts and developer commits")
     p_hist.add_argument("--run-id", default="run-001")
     p_hist.add_argument("--node", help="Only this stage")
@@ -536,10 +762,16 @@ def main():
     p_stop.add_argument("--clear", action="store_true", help="Remove SAFE_STOP lock")
     p_demo = sub.add_parser("demo", help="Run full end-to-end simulation with HITL, drift, and metrics")
     p_demo.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    p_demo_people = sub.add_parser(
+        "demo-people", help="Simulate a stage done by a person, and a blocked agent asking for help"
+    )
+    p_demo_people.add_argument("--workflow", default="workflows/sdlc-threat-model.yaml")
     args = parser.parse_args()
     store = StateStore()
     if args.cmd == "demo":
         asyncio.run(run_demo(args.workflow))
+    elif args.cmd == "demo-people":
+        asyncio.run(run_people_demo(args.workflow))
     elif args.cmd == "stop":
         stop_file = Path(".orchestrator/SAFE_STOP")
         if args.clear:
@@ -571,6 +803,21 @@ def main():
             return
         engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
         resume(engine, store, args.run_id, stages)
+    elif args.cmd == "task":
+        if args.task_cmd == "list":
+            print_tasks(store, args.run_id)
+        elif args.task_cmd == "checkout":
+            checkout_task(store, args.workflow, args.run_id, args.node, args.path)
+        else:
+            forge = local_forge(store, args.workflow, args.run_id)
+            if args.task_cmd == "show":
+                print_task(forge, store, args.run_id, args.node)
+            else:
+                task = store.get_task(args.run_id, args.node)
+                if task is None or task.state != "OPEN":
+                    sys.exit(f"'{args.node}' has no open issue in {args.run_id}.")
+                forge.close_issue(task.number, args.comment, actor=args.by)
+                print(f"Closed issue #{task.number}; the orchestrator acts on it on the next run.")
     elif args.cmd == "history":
         print_history(store, args.run_id, args.node)
     elif args.cmd == "metrics":

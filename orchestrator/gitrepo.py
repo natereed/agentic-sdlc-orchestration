@@ -165,6 +165,18 @@ class RunRepo:
         except GitError:
             return None
 
+    def set_branch(self, branch: str, start: str):
+        """Points branch at start, creating it or resetting it (e.g. a leftover merged branch)."""
+        self._git("branch", "-f", branch, start)
+
+    def head_commit(self, ref: str) -> Commit:
+        """The commit at ref, with its author and subject."""
+        sha, name, email, subject = self._git(
+            "log", "-1", f"--format=%H{_FIELD}%an{_FIELD}%ae{_FIELD}%s", ref
+        ).strip().split(_FIELD)
+        match = PR_RE.search(subject)
+        return Commit(sha, name, email, subject, int(match.group(1) or match.group(2)) if match else None)
+
     def commit_on_branch(
         self,
         branch: str,

@@ -1,0 +1,81 @@
+workflow:
+  name: sdlc-with-threat-model
+  version: "1.0"
+  global_policies:
+    block_patterns:
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS Access Key detected"
+      - pattern: 'sk-[a-zA-Z0-9]{20,}'
+        reason: "Hardcoded API secret key detected"
+  review:
+    forge: local          # issues and PRs kept in the state DB; or github
+    max_rounds: 3
+    blocked_issues: true  # a STAGE-BLOCKED agent opens an issue asking for help
+
+# A person writes the threat model; agents build and test against it.
+stages:
+  - id: requirements
+    dependencies: []
+    artifact: requirements.md
+    max_retries: 1
+    agent:
+      role: "Product Requirements Analyst"
+      allowed_tools: ["Read", "Write"]
+      prompt_template: |
+        Analyze the user request in request.md and produce structured functional requirements.
+        Write each as a list item starting with its ID, e.g. "- FR-1: ...".
+    exit_gate:
+      min_length: 40
+      must_match: ['^\W*FR-1\b']
+
+  - id: threat_model
+    dependencies: [requirements]
+    artifact: threat-model.md
+    # Done by a person: the orchestrator opens an issue assigning it, checks each
+    # push to the stage's branch with the exit gate below, and merges the PR on approval.
+    executor: human
+    assignees: [security-engineer]
+    due_in: 2d
+    escalate_to: [security-lead]
+    brief: |
+      Write a threat model for the service in requirements.md: its assets, entry points,
+      and threats (STRIDE is fine), with a mitigation for each under "## Mitigations",
+      numbered M-1, M-2, ... The implementation is built to those mitigations, and testing
+      checks them.
+    exit_gate:
+      must_match: ['^## Threats', '^## Mitigations', '^\W*M-1\b']
+
+  - id: implementation
+    dependencies: [requirements, threat_model]
+    artifact_dir: src
+    include: ["**/*.py"]
+    review: pr
+    max_retries: 2
+    agent:
+      role: "Senior Software Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash"]
+      prompt_template: |
+        Implement the service in clean, modular code. Implement every mitigation listed in
+        threat-model.md, and name the mitigation (e.g. "M-1") in a comment where you do.
+    exit_gate:
+      min_length: 30
+      shell_check: "{python} -m compileall -q {artifact_dir}"
+
+  - id: testing
+    dependencies: [implementation, threat_model]
+    artifact_dir: qa
+    seed_from: [implementation]
+    max_retries: 2
+    agent:
+      role: "QA & Verification Engineer"
+      allowed_tools: ["Read", "Write", "Bash"]
+      prompt_template: |
+        The implementation is in your working folder, read-only: do not change it. Add tests
+        under tests/, named test_qa_*.py, including one per mitigation in threat-model.md.
+        Run `python -m unittest discover -s tests -t .` and write test_report.txt.
+        If a mitigation isn't implemented, reply with STAGE-BLOCKED: followed by the
+        mitigation, where it's missing, and how to reproduce it.
+    exit_gate:
+      required_files: ["test_report.txt"]
+      shell_check: "{python} -m unittest discover -s tests -t ."
+      shell_check_forbid: ['expected failures=\d+']

@@ -12,6 +12,7 @@ class NodeStatus(str, Enum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    AWAITING_HUMAN = "AWAITING_HUMAN"  # assigned to a person (executor: human)
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     STALE = "STALE"
@@ -46,6 +47,29 @@ class StagePR:
     rounds: int = 0  # times changes were requested
     reviews_seen: str = ""  # submitted_at of the newest review already handled
     pending_feedback: Optional[str] = None  # review text for the next revision
+
+
+@dataclass
+class StageTask:
+    """An issue asking a person to act on a stage.
+
+    kind "assignment": the stage's executor is a person, who delivers on `branch`.
+    kind "blocked": the agent replied STAGE-BLOCKED; the issue closes itself once
+    the stage gets past the block.
+    """
+
+    run_id: str
+    node_id: str
+    kind: str  # assignment | blocked
+    number: int
+    url: str
+    base_sha: Optional[str]  # base branch HEAD when the issue was opened
+    branch: Optional[str] = None  # assignment only
+    state: str = "OPEN"  # OPEN | DONE (stage delivered / unblocked) | CLOSED (closed by a person)
+    checked_head: Optional[str] = None  # branch head whose checks were last run
+    due_at: Optional[float] = None  # epoch seconds
+    escalated: int = 0
+    reason: Optional[str] = None  # blocked only: the agent's STAGE-BLOCKED reason
 
 
 class StateStore:
@@ -102,6 +126,22 @@ class StateStore:
                     rounds INTEGER DEFAULT 0,
                     reviews_seen TEXT DEFAULT '',
                     pending_feedback TEXT,
+                    updated_at REAL,
+                    PRIMARY KEY (run_id, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS stage_tasks (
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    base_sha TEXT,
+                    branch TEXT,
+                    state TEXT NOT NULL,
+                    checked_head TEXT,
+                    due_at REAL,
+                    escalated INTEGER DEFAULT 0,
+                    reason TEXT,
                     updated_at REAL,
                     PRIMARY KEY (run_id, node_id)
                 );
@@ -225,6 +265,29 @@ class StateStore:
                 f"""INSERT OR REPLACE INTO stage_prs ({', '.join(fields)}, updated_at)
                     VALUES ({', '.join('?' for _ in fields)}, ?)""",
                 [getattr(pr, f) for f in fields] + [time.time()],
+            )
+
+    def get_task(self, run_id: str, node_id: str) -> Optional[StageTask]:
+        row = self.conn.execute(
+            "SELECT * FROM stage_tasks WHERE run_id = ? AND node_id = ?", (run_id, node_id)
+        ).fetchone()
+        if row is None:
+            return None
+        return StageTask(**{k: row[k] for k in StageTask.__dataclass_fields__})
+
+    def list_tasks(self, run_id: str) -> List[StageTask]:
+        rows = self.conn.execute(
+            "SELECT * FROM stage_tasks WHERE run_id = ? ORDER BY number", (run_id,)
+        ).fetchall()
+        return [StageTask(**{k: r[k] for k in StageTask.__dataclass_fields__}) for r in rows]
+
+    def upsert_task(self, task: StageTask):
+        fields = list(StageTask.__dataclass_fields__)
+        with self.conn:
+            self.conn.execute(
+                f"""INSERT OR REPLACE INTO stage_tasks ({', '.join(fields)}, updated_at)
+                    VALUES ({', '.join('?' for _ in fields)}, ?)""",
+                [getattr(task, f) for f in fields] + [time.time()],
             )
 
     def set_lineage_approval(self, run_id: str, node_id: str, commit_sha: str, approved_by: str):

@@ -91,14 +91,28 @@ class Forge(Protocol):
 
     def status(self, number: int) -> PRStatus: ...
 
-    def merge(self, number: int, message: str, stage: str) -> str:
+    def merge(self, number: int, message: str, stage: str, head: Optional[str] = None) -> str:
         """Merges the PR; returns the merge commit.
 
-        Raises MergeConflict if the branch conflicts with the base, MergeBlocked if
-        the merge was refused for any other reason.
+        With head, merges only if the PR's head is still that commit (the one that was
+        checked and approved). Raises MergeConflict if the branch conflicts with the
+        base, MergeBlocked if the merge was refused for any other reason.
         """
 
     def close(self, number: int, comment: str) -> None: ...
+
+    def find_pr(self, branch: str) -> Optional[PRRef]:
+        """The open PR from branch, if someone (e.g. the assigned developer) opened one."""
+
+    # Issues: assignments for human stages, and reports of blocked stages.
+    def open_issue(self, title: str, body: str, assignees: List[str]) -> PRRef: ...
+
+    def comment_issue(self, number: int, body: str) -> None: ...
+
+    def close_issue(self, number: int, comment: str) -> None: ...
+
+    def issue_state(self, number: int) -> str:
+        """OPEN or CLOSED."""
 
 
 # ---------------------------------------------------------------------------
@@ -128,11 +142,22 @@ class LocalForge:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (run_id, number)
                 );
+                CREATE TABLE IF NOT EXISTS local_issues (
+                    run_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,   -- shares numbering with local_prs, as on GitHub
+                    title TEXT NOT NULL,
+                    body TEXT,
+                    assignees TEXT,            -- comma-separated
+                    state TEXT NOT NULL,
+                    closed_by TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, number)
+                );
                 CREATE TABLE IF NOT EXISTS local_pr_activity (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
                     number INTEGER NOT NULL,
-                    kind TEXT NOT NULL,          -- review | comment | check
+                    kind TEXT NOT NULL,          -- review | comment | check (PRs and issues alike)
                     actor TEXT NOT NULL,
                     state TEXT,                  -- review state, or check success/failure
                     body TEXT,
@@ -154,11 +179,16 @@ class LocalForge:
     def push_branch(self, branch: str, new: bool = False) -> None:
         pass
 
+    def _next_number(self) -> int:
+        return self.conn.execute(
+            """SELECT COALESCE(MAX(number), 0) + 1 FROM (
+                   SELECT number FROM local_prs WHERE run_id = ?
+                   UNION ALL SELECT number FROM local_issues WHERE run_id = ?)""",
+            (self.run_id, self.run_id),
+        ).fetchone()[0]
+
     def open_pr(self, branch: str, base: str, title: str, body: str) -> PRRef:
-        row = self.conn.execute(
-            "SELECT COALESCE(MAX(number), 0) + 1 FROM local_prs WHERE run_id = ?", (self.run_id,)
-        ).fetchone()
-        number = row[0]
+        number = self._next_number()
         with self.conn:
             self.conn.execute(
                 """INSERT INTO local_prs (run_id, number, branch, base, title, body, state, created_at)
@@ -181,11 +211,13 @@ class LocalForge:
         ]
         return PRStatus(pr["state"], self.repo.rev(pr["branch"]), pr["merge_sha"], reviews, pr["closed_by"])
 
-    def merge(self, number: int, message: str, stage: str) -> str:
+    def merge(self, number: int, message: str, stage: str, head: Optional[str] = None) -> str:
         pr = self.get(number)
         if pr["state"] != OPEN:
             raise RuntimeError(f"PR #{number} is {pr['state']}")
-        sha = self.repo.merge(pr["branch"], message, self.run_id, stage)
+        if head and self.repo.rev(pr["branch"]) != head:
+            raise MergeBlocked(f"PR #{number}'s head moved past {head[:10]}")
+        sha = self.repo.merge(head or pr["branch"], message, self.run_id, stage)
         if sha is None:
             raise MergeConflict(f"PR #{number} ({pr['branch']}) conflicts with {pr['base']}")
         self._set_state(number, MERGED, "orchestrator", merge_sha=sha)
@@ -196,9 +228,52 @@ class LocalForge:
             self.comment(number, comment, actor)
         self._set_state(number, CLOSED, actor)
 
+    def find_pr(self, branch: str) -> Optional[PRRef]:
+        row = self.conn.execute(
+            "SELECT number FROM local_prs WHERE run_id = ? AND branch = ? AND state = ? ORDER BY number DESC",
+            (self.run_id, branch, OPEN),
+        ).fetchone()
+        return PRRef(row[0], self.url(row[0])) if row else None
+
+    def open_issue(self, title: str, body: str, assignees: List[str]) -> PRRef:
+        number = self._next_number()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO local_issues (run_id, number, title, body, assignees, state, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (self.run_id, number, title, body, ",".join(assignees), OPEN, iso_now()),
+            )
+        return PRRef(number, self.issue_url(number))
+
+    def comment_issue(self, number: int, body: str, actor: str = "orchestrator") -> None:
+        self._activity(number, "comment", actor, None, body, None)
+
+    def close_issue(self, number: int, comment: str, actor: str = "orchestrator") -> None:
+        if comment:
+            self.comment_issue(number, comment, actor)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE local_issues SET state = ?, closed_by = ? WHERE run_id = ? AND number = ?",
+                (CLOSED, actor, self.run_id, number),
+            )
+
+    def issue_state(self, number: int) -> str:
+        return self.get_issue(number)["state"]
+
     # -- used by the CLI -----------------------------------------------------
     def url(self, number: int) -> str:
         return f"local://{self.run_id}/pull/{number}"
+
+    def issue_url(self, number: int) -> str:
+        return f"local://{self.run_id}/issues/{number}"
+
+    def get_issue(self, number: int) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT * FROM local_issues WHERE run_id = ? AND number = ?", (self.run_id, number)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"No issue #{number} in run {self.run_id}")
+        return row
 
     def get(self, number: int) -> sqlite3.Row:
         row = self.conn.execute(
@@ -390,10 +465,11 @@ class GitHubForge:
         merge_sha = (pr.get("mergeCommit") or {}).get("oid")
         return PRStatus(pr["state"], pr.get("headRefOid"), merge_sha, reviews, merged_by)
 
-    def merge(self, number: int, message: str, stage: str) -> str:
+    def merge(self, number: int, message: str, stage: str, head: Optional[str] = None) -> str:
+        match = ["--match-head-commit", head] if head else []
         for attempt in range(2):
             try:
-                self._gh("pr", "merge", str(number), "--merge", "--subject", message.splitlines()[0])
+                self._gh("pr", "merge", str(number), "--merge", "--subject", message.splitlines()[0], *match)
                 break
             except RuntimeError as err:
                 # Only a real conflict means the stage must re-run. GitHub also refuses
@@ -421,6 +497,29 @@ class GitHubForge:
         if comment:
             args += ["--comment", comment]
         self._gh(*args)
+
+    def find_pr(self, branch: str) -> Optional[PRRef]:
+        prs = json.loads(self._gh("pr", "list", "--head", branch, "--state", "open", "--json", "number,url"))
+        return PRRef(prs[0]["number"], prs[0]["url"]) if prs else None
+
+    def open_issue(self, title: str, body: str, assignees: List[str]) -> PRRef:
+        args = ["issue", "create", "--title", title, "--body-file", "-"]
+        for login in assignees:
+            args += ["--assignee", login]
+        url = self._gh(*args, input_text=body).strip().splitlines()[-1]
+        return PRRef(int(url.rstrip("/").rsplit("/", 1)[-1]), url)
+
+    def comment_issue(self, number: int, body: str) -> None:
+        self._gh("issue", "comment", str(number), "--body-file", "-", input_text=body)
+
+    def close_issue(self, number: int, comment: str) -> None:
+        args = ["issue", "close", str(number)]
+        if comment:
+            args += ["--comment", comment]
+        self._gh(*args)
+
+    def issue_state(self, number: int) -> str:
+        return json.loads(self._gh("issue", "view", str(number), "--json", "state"))["state"]
 
 
 def make_forge(config: dict, conn: sqlite3.Connection, workspace_dir: Path, run_id: str) -> Forge:
