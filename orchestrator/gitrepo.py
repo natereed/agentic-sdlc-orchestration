@@ -218,6 +218,18 @@ class RunRepo:
         with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
             tar.extractall(dest, filter="data")
 
+    def restore(self, source: str, paths: Iterable[str]):
+        """Makes paths in the checkout and index match commit source.
+
+        Files under a path that source doesn't have are deleted; a path source
+        doesn't have at all is removed. Commit the result with commit().
+        """
+        for path in paths:
+            if self._git("ls-tree", "--name-only", source, "--", path.rstrip("/")).strip():
+                self._git("restore", f"--source={source}", "--staged", "--worktree", "--", path)
+            elif self._git("ls-files", "--", path).strip():
+                self._git("rm", "-r", "-q", "--", path)
+
     def merge(self, branch: str, message: str, run_id: str, stage: str) -> Optional[str]:
         """Merges branch into the checked-out branch (always a merge commit).
 
@@ -236,17 +248,21 @@ class RunRepo:
             return None
         return self.head()
 
-    def external_commits(self, since: Optional[str], paths: Iterable[str]) -> List[Commit]:
-        """Commits after `since` (all history if None) touching paths, not made by the orchestrator.
+    def external_commits(self, since: Optional[str], paths: Iterable[str], head: str = "HEAD") -> List[Commit]:
+        """Commits after `since` (all history if None) up to head touching paths, not made by the orchestrator.
 
-        Oldest first.
+        Oldest first. Raises GitError if head isn't in the repo.
         """
         paths = list(paths)
         if not paths or self.head() is None:
             return []
         if since and not self.has_commit(since):
             since = None  # e.g. the workspace was re-created; fall back to all history
-        rev = f"{since}..HEAD" if since else "HEAD"
+        rev = f"{since}..{head}" if since else head
+        return [c for c, stage in self.log(rev, paths) if not stage]
+
+    def log(self, rev: str, paths: Iterable[str]) -> List[Tuple[Commit, str]]:
+        """Every commit in rev touching paths, oldest first, with its Orchestrator-Stage trailer ('' if none)."""
         fmt = _FIELD.join(
             ["%H", "%an", "%ae", "%s", f"%(trailers:key={STAGE_TRAILER},valueonly,separator=%x2C)"]
         ) + _RECORD
@@ -257,9 +273,7 @@ class RunRepo:
             if not record:
                 continue
             sha, name, email, subject, stage = record.split(_FIELD)
-            if stage.strip():
-                continue
             match = PR_RE.search(subject)
             pr = int(match.group(1) or match.group(2)) if match else None
-            commits.append(Commit(sha, name, email, subject, pr))
+            commits.append((Commit(sha, name, email, subject, pr), stage.strip()))
         return commits

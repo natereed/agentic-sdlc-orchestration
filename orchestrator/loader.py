@@ -1,26 +1,106 @@
 import json
 import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 import yaml
 
 from .engine import StageSpec
+from .governance import People, parse_approval
+from .workspace import run_shell
 
-DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([mhdw])\s*$")
-DURATION_UNITS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
+# workflow.limits defaults: no cost limit; an agent attempt may take 30 minutes and
+# a shell check 10, so a hung agent or test can't hang the run.
+LIMIT_DEFAULTS = {"max_cost_usd": None, "stage_timeout": "30m", "check_timeout": "10m"}
+
+
+def positive_number(value, where: str) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{where} must be a positive number of dollars, not {value!r}")
+    return float(value)
+
+
+def load_limits(raw: dict) -> dict:
+    """The workflow's `limits:`, validated: {max_cost_usd, stage_timeout, check_timeout}.
+
+    workflow:
+      limits:
+        max_cost_usd: 25      # all agent calls in a run; none by default
+        stage_timeout: 30m    # each agent attempt, unless the stage sets timeout
+        check_timeout: 10m    # each exit-gate shell_check, unless the gate sets timeout
+    """
+    cfg = (raw.get("workflow") or {}).get("limits") or {}
+    unknown = sorted(set(cfg) - set(LIMIT_DEFAULTS))
+    if unknown:
+        raise ValueError(f"workflow.limits: unknown settings {unknown}; use {list(LIMIT_DEFAULTS)}")
+    merged = {**LIMIT_DEFAULTS, **cfg}
+    return {
+        "max_cost_usd": positive_number(merged["max_cost_usd"], "workflow.limits.max_cost_usd"),
+        "stage_timeout": parse_duration(merged["stage_timeout"], "workflow.limits.stage_timeout"),
+        "check_timeout": parse_duration(merged["check_timeout"], "workflow.limits.check_timeout"),
+    }
+
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*$")
+DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
 def parse_duration(value, where: str) -> Optional[float]:
-    """'90m', '12h', '3d', '1w' -> seconds."""
+    """'45s', '90m', '12h', '3d', '1w' -> seconds."""
     if value is None:
         return None
     match = DURATION_RE.match(str(value))
     if not match:
         raise ValueError(f"{where}: expected a duration like '12h' or '3d', not {value!r}")
     return float(match.group(1)) * DURATION_UNITS[match.group(2)]
+
+
+# Checks on an artifact's text, shared by exit gates and entry gates.
+TEXT_CHECKS = ("min_length", "must_contain", "must_match", "must_not_match", "json_fields")
+EXIT_GATE_KEYS = TEXT_CHECKS + ("required_files", "shell_check", "shell_check_forbid", "timeout")
+ENTRY_CHECK_KEYS = TEXT_CHECKS + ("required_files",)
+AGENT_KEYS = ("role", "prompt_template", "allowed_tools", "model")
+
+
+def check_text(cfg: dict, text: str) -> Optional[str]:
+    """Why text fails cfg's text checks, or None if it passes."""
+    min_len = cfg.get("min_length", 0)
+    if len(text.strip()) < min_len:
+        return f"length {len(text.strip())} < required {min_len}"
+
+    for token in cfg.get("must_contain", []):
+        if token not in text:
+            return f"missing required marker: '{token}'"
+
+    # Regexes, matched per line, for checks substring matching can't express
+    # (e.g. FR-1 must start a requirement line, not appear in a sentence).
+    for pattern in cfg.get("must_match", []):
+        if not re.search(pattern, text, re.MULTILINE):
+            return f"no line matches required pattern: {pattern}"
+    for pattern in cfg.get("must_not_match", []):
+        hit = re.search(pattern, text, re.MULTILINE)
+        if hit:
+            return f"forbidden pattern {pattern} matches '{hit.group(0)}'"
+
+    # Structured check for JSON artifacts: parse, then compare fields
+    # ("a.b" reaches nested objects). Immune to spacing and key order.
+    expected_fields = cfg.get("json_fields")
+    if expected_fields:
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError as err:
+            return f"not valid JSON ({err})"
+        for path, want in expected_fields.items():
+            value = doc
+            for key in path.split("."):
+                if not isinstance(value, dict) or key not in value:
+                    return f"JSON field '{path}' is missing"
+                value = value[key]
+            if value != want or type(value) is not type(want):
+                return f"JSON field '{path}' is {json.dumps(value)}, expected {json.dumps(want)}"
+    return None
 
 
 def describe_gate(cfg: dict) -> str:
@@ -30,6 +110,7 @@ def describe_gate(cfg: dict) -> str:
         parts.append(f"at least {cfg['min_length']} characters")
     parts += [f"contains `{t}`" for t in cfg.get("must_contain", [])]
     parts += [f"a line matches `{p}`" for p in cfg.get("must_match", [])]
+    parts += [f"no line matches `{p}`" for p in cfg.get("must_not_match", [])]
     parts += [f"JSON field `{k}` is `{json.dumps(v)}`" for k, v in (cfg.get("json_fields") or {}).items()]
     parts += [f"file `{f}` exists" for f in cfg.get("required_files", [])]
     if cfg.get("shell_check"):
@@ -43,6 +124,7 @@ def load_workflow_from_yaml(
 ) -> tuple[List[StageSpec], Dict[str, dict], Callable[[str, str], tuple[bool, str]]]:
     """Parses a declarative YAML workflow into StageSpecs, agent configs, and a policy guard."""
     raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    limits = load_limits(raw)
 
     # 1. Compile global policy guardrails from YAML
     block_rules = raw.get("workflow", {}).get("global_policies", {}).get("block_patterns", [])
@@ -83,10 +165,17 @@ def load_workflow_from_yaml(
         human_keys = [k for k in ("assignees", "due_in", "escalate_to", "brief") if k in item]
         if executor == "agent" and human_keys:
             raise ValueError(f"Stage '{nid}': {human_keys} only apply to executor: human")
+        agent_only = [k for k in ("timeout", "max_cost_usd") if k in item]
+        if executor == "human" and agent_only:
+            raise ValueError(f"Stage '{nid}': {agent_only} apply to agent stages; a person's stage has due_in")
         if executor == "human" and item.get("requires_hitl"):
             raise ValueError(f"Stage '{nid}': a human stage is approved by reviewing its PR; drop requires_hitl")
         gate_cfg = item.get("exit_gate", {})
-        agent_configs[nid] = item.get("agent", {})
+        unknown = sorted(set(gate_cfg) - set(EXIT_GATE_KEYS))
+        if unknown:
+            raise ValueError(f"Stage '{nid}': unknown exit_gate checks {unknown}; use {list(EXIT_GATE_KEYS)}")
+        agent_configs[nid] = dict(item.get("agent", {}))
+        fallback_retries, rollback = parse_failure_settings(nid, item, executor, agent_configs[nid])
         # Upstream artifacts are passed as file paths, so a stage with dependencies
         # must be able to read them. (An empty list means Claude's default tools.)
         tools = agent_configs[nid].get("allowed_tools", [])
@@ -96,38 +185,15 @@ def load_workflow_from_yaml(
                 f"so it couldn't open its upstream files"
             )
 
-        def make_exit_gate(cfg: dict, file_rel: Optional[str]):
+        check_timeout = parse_duration(gate_cfg.get("timeout"), f"Stage '{nid}' exit_gate.timeout") or limits["check_timeout"]
+
+        def make_exit_gate(cfg: dict, file_rel: Optional[str], check_timeout: float = check_timeout):
             def _gate(node_id: str, output: str, staging_dir: Path) -> tuple[bool, str]:
-                min_len = cfg.get("min_length", 0)
-                if len(output.strip()) < min_len:
-                    return False, f"Output length {len(output.strip())} < required {min_len}"
-
-                for token in cfg.get("must_contain", []):
-                    if token not in output:
-                        return False, f"Missing required marker: '{token}'"
-
-                # Regexes, matched per line, for checks substring matching can't express
-                # (e.g. FR-1 must start a requirement line, not appear in a sentence).
-                for pattern in cfg.get("must_match", []):
-                    if not re.search(pattern, output, re.MULTILINE):
-                        return False, f"No line matches required pattern: {pattern}"
-
-                # Structured check for JSON artifacts: parse, then compare fields
-                # ("a.b" reaches nested objects). Immune to spacing and key order.
-                expected_fields = cfg.get("json_fields")
-                if expected_fields:
-                    try:
-                        doc = json.loads(output)
-                    except json.JSONDecodeError as err:
-                        return False, f"Output is not valid JSON ({err}); reply with only the JSON document"
-                    for path, want in expected_fields.items():
-                        value = doc
-                        for key in path.split("."):
-                            if not isinstance(value, dict) or key not in value:
-                                return False, f"JSON field '{path}' is missing"
-                            value = value[key]
-                        if value != want or type(value) is not type(want):
-                            return False, f"JSON field '{path}' is {json.dumps(value)}, expected {json.dumps(want)}"
+                problem = check_text(cfg, output)
+                if problem:
+                    if problem.startswith("not valid JSON"):
+                        problem = f"Output is {problem}; reply with only the JSON document"
+                    return False, problem[0].upper() + problem[1:]
 
                 for rel in cfg.get("required_files", []):
                     if not (staging_dir / rel).is_file():
@@ -149,14 +215,15 @@ def load_workflow_from_yaml(
                         # The orchestrator's own interpreter, so checks don't depend on PATH.
                         python=shlex.quote(sys.executable),
                     )
-                    proc = subprocess.run(
-                        cmd, shell=True, cwd=staging_dir, capture_output=True, text=True
-                    )
-                    if proc.returncode != 0:
-                        return False, f"Shell check failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                    status, out, err = run_shell(cmd, staging_dir, check_timeout)
+                    if status is None:
+                        tail = (err.strip() or out.strip()).splitlines()[-1:] or [""]
+                        return False, f"Shell check timed out after {check_timeout:.0f}s and was killed (last output: {tail[0][:200]})"
+                    if status != 0:
+                        return False, f"Shell check failed: {err.strip() or out.strip()}"
                     # A zero exit isn't always a clean pass (e.g. unittest exits 0 with
                     # "OK (expected failures=1)"), so output can be checked too.
-                    check_output = f"{proc.stdout}\n{proc.stderr}"
+                    check_output = f"{out}\n{err}"
                     for pattern in cfg.get("shell_check_forbid", []):
                         hit = re.search(pattern, check_output, re.MULTILINE)
                         if hit:
@@ -188,13 +255,143 @@ def load_workflow_from_yaml(
                 gate_summary=describe_gate(gate_cfg),
                 max_retries=item.get("max_retries", 2),
                 exit_gate=make_exit_gate(gate_cfg, artifact_file) if gate_cfg else None,
+                fallback_retries=fallback_retries,
+                timeout=None if executor == "human" else (
+                    parse_duration(item.get("timeout"), f"Stage '{nid}' timeout") or limits["stage_timeout"]
+                ),
+                max_cost_usd=positive_number(item.get("max_cost_usd"), f"Stage '{nid}' max_cost_usd"),
+                rollback_to=rollback["to"],
+                rollback_command=rollback["command"],
+                rollback_timeout=rollback["timeout"],
             )
         )
+
+    # Entry gates and approval rules name other stages, so they're built once every stage is known.
+    by_id = {spec.node_id: spec for spec in stages}
+    people = People.from_yaml(raw)
+    for item in raw.get("stages", []):
+        spec = by_id[item["id"]]
+        if item.get("entry_gate"):
+            spec.entry_gate = make_entry_gate(spec, item["entry_gate"], by_id, Path(workspace_dir))
+        if "approval" in item:
+            if not (spec.requires_hitl or spec.review == "pr"):
+                raise ValueError(
+                    f"Stage '{spec.node_id}': approval needs a gate to apply to (requires_hitl: true, "
+                    f"review: pr, or executor: human)"
+                )
+            spec.approval = parse_approval(spec.node_id, item["approval"], people, set(by_id))
 
     return stages, agent_configs, yaml_policy_guard
 
 
+def parse_failure_settings(nid: str, item: dict, executor: str, agent_cfg: dict) -> tuple[Optional[int], dict]:
+    """A stage's `fallback:` and `rollback:` settings, validated.
+
+    fallback:
+      max_retries: 1            # retries for the fallback agent (default 0: one attempt)
+      agent: {model: opus}      # replaces these keys of the stage's agent settings
+    rollback:
+      to: last_good             # or none (default)
+      command: "./undo.sh {run_id} {stage}"   # optional; runs first, in the run workspace
+      timeout: 10m
+
+    The fallback's merged agent settings are stored under agent_cfg["fallback"].
+    """
+    fallback = item.get("fallback")
+    rollback = item.get("rollback")
+    if executor == "human" and (fallback or rollback):
+        raise ValueError(f"Stage '{nid}': fallback and rollback apply to agent stages; a person's stage doesn't run out of attempts")
+
+    fallback_retries = None
+    if fallback is not None:
+        if not isinstance(fallback, dict):
+            raise ValueError(f"Stage '{nid}': fallback must be a mapping with 'agent' (and optionally 'max_retries')")
+        unknown = sorted(set(fallback) - {"agent", "max_retries"})
+        if unknown:
+            raise ValueError(f"Stage '{nid}': unknown fallback settings {unknown}")
+        overrides = fallback.get("agent") or {}
+        if not isinstance(overrides, dict) or not overrides:
+            raise ValueError(
+                f"Stage '{nid}': fallback.agent must change at least one of {list(AGENT_KEYS)}; "
+                f"for more attempts by the same agent, raise max_retries"
+            )
+        unknown = sorted(set(overrides) - set(AGENT_KEYS))
+        if unknown:
+            raise ValueError(f"Stage '{nid}': unknown fallback.agent settings {unknown}; use {list(AGENT_KEYS)}")
+        fallback_retries = fallback.get("max_retries", 0)
+        if not isinstance(fallback_retries, int) or isinstance(fallback_retries, bool) or fallback_retries < 0:
+            raise ValueError(f"Stage '{nid}': fallback.max_retries must be a whole number, 0 or more")
+        merged = {k: v for k, v in agent_cfg.items() if k != "fallback"}
+        merged.update(overrides)
+        tools = merged.get("allowed_tools", [])
+        if item.get("dependencies") and tools and "Read" not in tools:
+            raise ValueError(f"Stage '{nid}': the fallback agent's allowed_tools lack 'Read', so it couldn't open its upstream files")
+        agent_cfg["fallback"] = merged
+
+    rollback = rollback or {}
+    if not isinstance(rollback, dict):
+        raise ValueError(f"Stage '{nid}': rollback must be a mapping, e.g. {{to: last_good}}")
+    unknown = sorted(set(rollback) - {"to", "command", "timeout"})
+    if unknown:
+        raise ValueError(f"Stage '{nid}': unknown rollback settings {unknown}")
+    to = rollback.get("to", "none")
+    if to not in ("none", "last_good"):
+        raise ValueError(f"Stage '{nid}': rollback.to must be 'none' or 'last_good', not {to!r}")
+    command = rollback.get("command")
+    if command is not None and (not isinstance(command, str) or not command.strip()):
+        raise ValueError(f"Stage '{nid}': rollback.command must be a shell command")
+    if "timeout" in rollback and not command:
+        raise ValueError(f"Stage '{nid}': rollback.timeout applies to rollback.command")
+    timeout = parse_duration(rollback.get("timeout", "10m"), f"Stage '{nid}' rollback.timeout")
+    return fallback_retries, {"to": to, "command": command, "timeout": timeout}
+
+
+def make_entry_gate(spec: StageSpec, cfg, by_id: Dict[str, StageSpec], workspace_dir: Path):
+    """Checks on a stage's inputs before it starts, one set per input.
+
+    entry_gate:
+      architecture:                       # an input: a dependency, or `request`
+        must_match: ['^##\\s+Trade-offs']
+      implementation:
+        required_files: [webhooks/handler.py]   # folder inputs: paths inside the folder
+    """
+    nid = spec.node_id
+    inputs = list(spec.dependencies) or ["request"]
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Stage '{nid}': entry_gate maps each input to its checks, e.g. {{{inputs[0]}: {{min_length: 40}}}}")
+    for input_id, checks in cfg.items():
+        if input_id not in inputs:
+            raise ValueError(f"Stage '{nid}': entry_gate input '{input_id}' isn't one of its inputs {inputs}")
+        if not isinstance(checks, dict) or not checks:
+            raise ValueError(f"Stage '{nid}': entry_gate.{input_id} must be a mapping of checks")
+        unknown = sorted(set(checks) - set(ENTRY_CHECK_KEYS))
+        if unknown:
+            raise ValueError(f"Stage '{nid}': unknown entry_gate.{input_id} checks {unknown}; use {list(ENTRY_CHECK_KEYS)}")
+        if checks.get("required_files") and not (input_id in by_id and by_id[input_id].artifact_dir):
+            raise ValueError(f"Stage '{nid}': entry_gate.{input_id}.required_files needs a folder (artifact_dir) input")
+
+    def _gate(node_id: str, upstream_text: Dict[str, str]) -> tuple[bool, str]:
+        for input_id, checks in cfg.items():
+            text = upstream_text.get(input_id)
+            if text is None:
+                return False, f"input '{input_id}' is missing"
+            problem = check_text(checks, text)
+            if problem:
+                return False, f"input '{input_id}': {problem}"
+            for rel in checks.get("required_files", []):
+                if not (workspace_dir / by_id[input_id].artifact_dir / rel).is_file():
+                    return False, f"input '{input_id}': required file '{rel}' is missing"
+        return True, "Passed"
+
+    return _gate
+
+
 REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3, "blocked_issues": True}
+
+
+def load_people(yaml_path: str) -> People:
+    """The workflow's `people:` (see orchestrator.governance)."""
+    return People.from_yaml(yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {})
 
 
 def load_review_config(yaml_path: str) -> dict:

@@ -5,9 +5,12 @@ workspace changes until the attempt passes policy and exit gates; then the
 staged files are promoted into place.
 """
 import hashlib
+import os
 import shutil
+import signal
+import subprocess
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Tuple
 
 STAGING_DIRNAME = ".staging"
 # A blocked stage's working files are kept here (<run>/.blocked/<stage>/) so whoever
@@ -96,3 +99,25 @@ def promote(staging: Path, target: Path, include: Iterable[str], exclude: Iterab
         target.rename(previous)
     incoming.rename(target)
     shutil.rmtree(previous, ignore_errors=True)
+
+
+def run_shell(cmd: str, cwd: Path, timeout: Optional[float]) -> Tuple[Optional[int], str, str]:
+    """Runs a shell command; returns (exit status, stdout, stderr), status None on timeout.
+
+    The command gets its own process group, so a timeout kills everything it
+    started (e.g. a test runner under the shell), not just the shell.
+    """
+    proc = subprocess.Popen(
+        cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return None, out, err
