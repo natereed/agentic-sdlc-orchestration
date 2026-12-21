@@ -218,6 +218,18 @@ class RunRepo:
         with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
             tar.extractall(dest, filter="data")
 
+    def restore(self, source: str, paths: Iterable[str]):
+        """Makes paths in the checkout and index match commit source.
+
+        Files under a path that source doesn't have are deleted; a path source
+        doesn't have at all is removed. Commit the result with commit().
+        """
+        for path in paths:
+            if self._git("ls-tree", "--name-only", source, "--", path.rstrip("/")).strip():
+                self._git("restore", f"--source={source}", "--staged", "--worktree", "--", path)
+            elif self._git("ls-files", "--", path).strip():
+                self._git("rm", "-r", "-q", "--", path)
+
     def merge(self, branch: str, message: str, run_id: str, stage: str) -> Optional[str]:
         """Merges branch into the checked-out branch (always a merge commit).
 

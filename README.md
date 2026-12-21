@@ -126,7 +126,8 @@ flowchart TD
     CF -- yes --> ST["Discard output, STALE<br/>PROMOTE_CONFLICT; re-runs on top of the change"]
     CF -- no --> K["Promote output into the workspace and commit it<br/>COMPLETED, or AWAITING_APPROVAL"]
     R{Attempts left?} -- "yes: retry with the<br/>failure as feedback" --> C
-    R -- no --> L["fallback_fn if set,<br/>else ROLLED_BACK"]
+    R -- "no, but a fallback agent is set:<br/>its attempts, same checks" --> C
+    R -- no --> L["ROLLED_BACK; rollback settings<br/>run once no stage is running"]
     K --> Z[Delete .staging/STAGE/]
     F --> Z
     L --> Z
@@ -138,7 +139,7 @@ Key properties:
 - **Two kinds of artifact.**
   - **File stages** (`artifact: x.md`): the agent's final reply *is* the file's contents.
   - **Folder stages** (`artifact_dir: src`): the agent writes files with its tools, and the reply is only a summary, recorded in lineage.
-- **Promotion is the only write to the workspace.** A folder is built beside its target and swapped in with renames, so it is never half-written. A failed attempt never touches accepted output. Each promotion is a git commit by `SDLC Orchestrator`, with `Orchestrator-Run` and `Orchestrator-Stage` trailers; its SHA is the stage's `checkpoint_ref`, is stored in lineage and approval events, and is what `rollback_fn` receives.
+- **Promotion is the only write to the workspace.** A folder is built beside its target and swapped in with renames, so it is never half-written. A failed attempt never touches accepted output. Each promotion is a git commit by `SDLC Orchestrator`, with `Orchestrator-Run` and `Orchestrator-Stage` trailers; its SHA is the stage's `checkpoint_ref`, and is stored in lineage and approval events.
 - **Retries keep their work.** `work/` persists across attempts, so the agent fixes its previous files in place instead of starting over.
 - **Inputs are passed by path, not content.** The prompt lists each upstream file. The agent `Read`s what it needs from `inputs/`, which is granted with `--add-dir`. Snapshots are taken when the stage starts, so a stage sees exactly the version recorded in its lineage.
 - **Outputs are hashed for change detection.** A folder's output is turned into one canonical text: its files sorted by relative path, each with a path header. That text is hashed for lineage and change detection, scanned by the policy guard, and checked by the exit gate. Build by-products such as `__pycache__` and `*.pyc` are left out.
@@ -166,8 +167,12 @@ stateDiagram-v2
     AWAITING_APPROVAL --> FAILED: PR closed, or review rounds exhausted
 
     RUNNING --> RUNNING: gate failed, retry with feedback
-    RUNNING --> FAILED: STAGE-BLOCKED, or entry gate failed
-    RUNNING --> ROLLED_BACK: retries exhausted
+    RUNNING --> FAILED: STAGE-BLOCKED
+    PENDING --> FAILED: entry gate failed
+    STALE --> FAILED: entry gate failed
+    RUNNING --> ROLLED_BACK: every attempt failed, fallback included
+    ROLLED_BACK --> COMPLETED: rollback to last_good restored it
+    STALE --> COMPLETED: restored by another stage's rollback
     RUNNING --> STALE: interrupted by SAFE_STOP or a crash
     RUNNING --> STALE: artifact changed while running (PROMOTE_CONFLICT)
 
@@ -207,18 +212,29 @@ Each walkthrough covers what triggers the failure, what the engine does, the aud
 **Demo:** step 1 of `cli.py demo` has `architecture` leave out its trade-offs on the first attempt, then pass on the retry.
 **Recovery:** automatic.
 
-### 2. Retries run out
+### 2. Retries run out: fallback, then rollback
 
 **Trigger:** every attempt fails, from the gate, the policy guard, a CLI error, or tampering (see #6).
 
-1. After the last attempt, the engine calls `fallback_fn` if the stage has one. That function's output is accepted as `COMPLETED`.
-2. Otherwise, the engine calls `rollback_fn` if one is set, marks the stage `ROLLED_BACK`, and records `NODE_ROLLBACK` with the last error.
-3. The workspace is unchanged, because failed attempts are never promoted. The staging folder is deleted.
+1. **Fallback.** If the stage has a `fallback:`, the engine records `NODE_FALLBACK_STARTED` and keeps going with the fallback agent's settings: the stage's `agent:` settings with `fallback.agent` laid over them, such as another `model`, `role`, prompt or tools. It gets `fallback.max_retries` + 1 attempts (default 1), and its first prompt carries the last failure. Its output goes through the same guard and gates, and into a PR for `review: pr` stages. If it passes, the stage completes as usual (`NODE_FALLBACK_SUCCEEDED`), and its lineage rationale starts with `[fallback agent]`.
+2. **ROLLED_BACK.** Once every attempt has failed, the stage is `ROLLED_BACK`. Failed attempts were never promoted, so the workspace is still at the last accepted version. The staging folder is deleted. Without `rollback:` settings, that's all: the engine records `NODE_ROLLBACK` with the last error.
+3. **Rollback command.** With `rollback.command`, the command runs in the run workspace, to undo effects outside it (`{run_id}`, `{stage}`, `{good_commit}` and `{python}` are filled in, and it's stopped after `rollback.timeout`, default `10m`). If it fails, nothing more is done and `last_error` says so: something outside may still need a person.
+4. **Rollback to the last good version** (`rollback: {to: last_good}`). Each time a stage is accepted, the engine checks that the stage and everything upstream of it are `COMPLETED`, consistent with each other (each built on the current version of its inputs) and committed. If so, HEAD is the stage's *good commit*. Rollback returns the stage, every stage upstream of it, and `request.md` to that commit, in one commit by the orchestrator (`Roll back <stage> and its inputs to <sha>`), recorded in lineage as `rollback` for each stage it changed:
+    - those stages are `COMPLETED` again. They were all accepted at that commit, approvals included, so nothing re-runs and nobody re-approves;
+    - other stages are checked against the restored files. One whose last accepted version was built on exactly those inputs is `COMPLETED` again (`NODE_RESTORED`); this is usually the stages after the failed one, which the reverted change had made `STALE`. One whose inputs no longer match what it was built on, such as a parallel stage that already ran on the reverted version, becomes `STALE` and re-runs;
+    - an open PR for the failed stage is closed, and an open blocked-stage issue is closed with a note.
 
-**Events:** `NODE_RETRY` × N → `NODE_ROLLBACK`.
+    The restore runs between rounds, when no stage is running. It is skipped, with the reason in `NODE_ROLLBACK` and `last_error`, if the stage was never accepted together with its inputs, if a stage upstream isn't `COMPLETED`, if those files have uncommitted changes, or if SAFE_STOP is on.
+
+In effect, a change that the pipeline can't carry through is reverted, and the run returns to the last state in which everything was accepted. `NODE_ROLLBACK` lists what was reverted (`reverted`, which can include `request`); `status` shows `Rolled back to its last good version (...)` on the stage.
+
+**Events:** `NODE_RETRY` × N → `NODE_FALLBACK_STARTED` → `NODE_RETRY` × M → `NODE_ROLLBACK` (→ `NODE_RESTORED` for stages restored after it).
+**Example:** `workflows/sdlc.yaml` gives `implementation` an Opus fallback and `rollback: {to: last_good}`. If a new request leads to an architecture that neither agent can implement, the request, requirements and architecture go back to the versions the current implementation was built on.
 **Recovery:** fix the cause, such as the prompt, the gate or an upstream output, then either:
 - change an upstream output, so the stage becomes `STALE` and re-runs automatically; or
 - run `cli.py rerun --node <stage>`.
+
+After a rollback to the last good version, re-apply the reverted change (for example, run with the new request again) once the cause is fixed.
 
 ### 3. The agent can't do the work, and blocks
 
@@ -240,6 +256,15 @@ testing   FAILED   1
 **Recovery:** fix the cause upstream and resume with `cli.py run`. If you fixed it by committing a change to the upstream output, the change is recorded (#12) and detected (#7), and the failed stage is retried automatically. The `.blocked/` folder is cleared once the stage passes, and the issue closes itself (`BLOCK_RESOLVED`) with a comment naming the commits, and their authors, made since the block. Closing the issue by hand dismisses it (`BLOCKED_ISSUE_CLOSED`); the stage stays failed.
 
 **Why this exists (live):** before this rule, the first live run gave `requirements` no request to analyze. Both `requirements` and `architecture` wrote polished "BLOCKED" placeholder documents, and both passed their text-matching gates. A placeholder that passes its gate is worse than a failure.
+
+### 3a. An input fails a stage's entry gate
+
+**Trigger:** before a stage starts, its `entry_gate` checks its inputs and one fails. Upstream stages' outputs passed their own exit gates, so this mostly catches what didn't: a developer's commit to an upstream artifact (#12), or what the stage needs beyond the upstream's own checks. For example, `architecture` in `sdlc.yaml` refuses requirements with `TBD` in them.
+
+1. The agent isn't called. The stage becomes `FAILED` with `Entry gate failed: input '<id>': <reason>` (`ENTRY_GATE_FAILED`).
+2. With a forge, an issue asks for the input to be fixed (`BLOCKED_ISSUE_OPENED`), as in #3.
+
+**Recovery:** fix the input and commit it. The stage is retried once its input changes, and the issue closes itself with the fixing commits (`BLOCK_RESOLVED`).
 
 ### 4. The gate is fooled by the agent's report
 
@@ -421,9 +446,20 @@ stages:
     agent:
       role: "QA & Verification Engineer"        # --append-system-prompt
       allowed_tools: ["Read", "Write", "Bash"]  # --tools and --allowedTools; empty = Claude defaults
+      model: sonnet                             # --model; optional
       prompt_template: |
         ...
+    entry_gate:                     # checks on inputs before the stage starts; see below
+      implementation:               # an input: a dependency, or `request` for a stage with none
+        required_files: [webhooks/handler.py]
     exit_gate: { ... }              # see below
+    fallback:                       # after the attempts above fail (see walkthrough #2)
+      max_retries: 1                # the fallback's own retries (default 0: one attempt)
+      agent: { model: opus }        # replaces these agent settings: role, prompt_template, allowed_tools, model
+    rollback:                       # once every attempt has failed
+      to: last_good                 # or none (default): leave the workspace as it is
+      command: "./undo.sh {stage}"  # optional; runs first, in the run workspace
+      timeout: 10m                  # for the command (default 10m)
 
   - id: threat_model                # a stage done by a person
     dependencies: [requirements]
@@ -443,7 +479,9 @@ Loading checks:
 - a stage with dependencies includes `Read` in a non-empty `allowed_tools`, since it couldn't open its inputs otherwise;
 - the DAG has no cycles or unknown dependencies;
 - `review` is `pr` or absent, and `workflow.review.forge` is `local` or `github`;
-- `executor` is `agent` (the default) or `human`; `assignees`, `due_in`, `escalate_to` and `brief` only appear on human stages, which don't set `requires_hitl` (review is their approval).
+- `executor` is `agent` (the default) or `human`; `assignees`, `due_in`, `escalate_to` and `brief` only appear on human stages, which don't set `requires_hitl` (review is their approval);
+- `exit_gate` and `entry_gate` use only the checks listed below; `entry_gate` names only the stage's inputs, and uses `required_files` only for folder inputs;
+- `fallback.agent` changes at least one of `role`, `prompt_template`, `allowed_tools` and `model`, and keeps `Read` if the stage has inputs; `rollback.to` is `none` or `last_good`; human stages set neither.
 
 **GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
 
@@ -456,10 +494,13 @@ Run the orchestrator's `gh` as its own account (a bot user or GitHub App token),
 | `min_length: N` | The output, stripped of surrounding whitespace, has at least N characters |
 | `must_contain: [s, ...]` | Each string appears somewhere in the output |
 | `must_match: [regex, ...]` | Each regex matches, in multiline mode, so `^` means start of line |
+| `must_not_match: [regex, ...]` | No regex matches (multiline mode) |
 | `json_fields: {path: value}` | The output parses as JSON, and each field equals the value with the same type. `a.b` reaches into nested objects |
 | `required_files: [path, ...]` | Each file exists in the staging folder |
 | `shell_check: "cmd"` | The command exits 0. It runs with the staging folder as its working directory |
 | `shell_check_forbid: [regex, ...]` | The `shell_check` output (stdout and stderr) matches none of these |
+
+**Entry gate checks** are set per input and use the text checks above: `min_length`, `must_contain`, `must_match`, `must_not_match` and `json_fields`, run on the input's text (a folder input's files bundled as in "How a stage runs"). A folder input can also use `required_files`, paths inside that input's folder.
 
 Placeholders in `shell_check`:
 
@@ -512,12 +553,12 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 
 | Table | Contents |
 |---|---|
-| `node_states` | Each stage's status, attempt count, input and output hashes, `checkpoint_ref` (the commit of its accepted output), and last error |
-| `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale |
+| `node_states` | Each stage's status, attempt count, input and output hashes, `checkpoint_ref` (the commit of its accepted output), last error, the input and output hashes of its last accepted version, and its good commit (#2) |
+| `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale; rollbacks are rows with attempt 0 and prompt hash `rollback` |
 | `stage_prs` | Each `review: pr` stage's current PR: number, URL, branch, base and head commits, state, review rounds, and review feedback waiting for the next revision |
 | `stage_tasks` | Each stage's assignment or blocked-stage issue: number, URL, branch, base commit, state, the last commit checked, due date, whether it was escalated, and the blocked reason |
 | `local_prs`, `local_issues`, `local_pr_activity` | The local forge: PRs and issues (one numbering, as on GitHub), and their reviews, comments and checks |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_BLOCKED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -536,7 +577,8 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **The local forge has no remote.** With `forge: local`, getting a change from elsewhere into a run workspace (`git pull`) is left to you; with `forge: github` the engine pulls.
 - **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
 - **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
-- **Some hooks are code-only.** `entry_gate`, `fallback_fn` and `rollback_fn` exist on `StageSpec`, but the YAML loader can't set them. In practice, `ROLLED_BACK` means "retries ran out". Nothing needs undoing, because failed attempts never reach the workspace.
+- **Rollback to the last good version needs no approval.** It only returns to versions that were all accepted, approvals included, but it does revert newer approved work upstream, and the request, without asking anyone. Its scope is the failed stage and what's upstream of it; other stages are re-checked, not reverted. It acts on the run workspace only: undoing anything outside is up to `rollback.command`.
+- **Runs from before rollback support have no good commits.** A stage gets one when it's next accepted; until then `rollback: {to: last_good}` is skipped with the reason recorded.
 - **Metric caveats.**
   - The mean time to recover only measures from `NODE_MARKED_STALE` to `NODE_COMPLETED`, so it includes time spent waiting for a human.
   - Blocked and rolled-back stages aren't counted.
@@ -550,8 +592,8 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 
 | File | Responsibility |
 |---|---|
-| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, attempts and retries, change detection, approvals, blocked stages, seeding and promotion, delivering stages as PRs (opening, revising, merging), and people's work: assignments, delivery checks, deadlines, and blocked-stage issues |
-| `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs, the policy guard and the exit gates |
+| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, entry gates, attempts, retries and fallback agents, rollback to the last good version, change detection, approvals, blocked stages, seeding and promotion, delivering stages as PRs (opening, revising, merging), and people's work: assignments, delivery checks, deadlines, and blocked-stage issues |
+| `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs (fallbacks included), the policy guard, and the entry and exit gates; checks fallback and rollback settings |
 | `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place |

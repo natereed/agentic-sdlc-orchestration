@@ -1,6 +1,10 @@
 import asyncio
+import dataclasses
 import re
+import shlex
 import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,11 +53,25 @@ class StageSpec:
     escalate_to: List[str] = field(default_factory=list)  # mentioned once it's overdue
     gate_summary: str = ""  # the exit gate in words, for the assignment
     max_retries: int = 2
+    # (node_id, {input id: text}) -> (ok, message). Checked before the stage starts:
+    # inputs a person committed never passed their own stage's exit gate.
     entry_gate: Optional[Callable[[str, Dict[str, str]], tuple[bool, str]]] = None
     # (node_id, output, staging_dir) -> (ok, message)
     exit_gate: Optional[Callable[[str, str, Path], tuple[bool, str]]] = None
-    fallback_fn: Optional[Callable[[str, str], Awaitable[str]]] = None
-    rollback_fn: Optional[Callable[[str, Optional[str]], Awaitable[None]]] = None
+    # After the agent's retries run out, the stage is tried again with its fallback
+    # agent settings (another model, prompt or tools), which get fallback_retries
+    # retries of their own. Same guard and gates. None: no fallback.
+    fallback_retries: Optional[int] = None
+    # Which agent settings the executor should use: "primary" or "fallback".
+    # The engine sets it on the copy of the spec it passes to the executor.
+    agent_variant: str = "primary"
+    # When every attempt has failed: "none" leaves the workspace as it is (failed
+    # attempts never reach it); "last_good" restores this stage and everything
+    # upstream of it to the last commit at which they were all accepted together.
+    rollback_to: str = "none"
+    # Runs first (in the run workspace), to undo effects outside it, e.g. a deployment.
+    rollback_command: Optional[str] = None
+    rollback_timeout: float = 600.0
 
     @property
     def artifact_ref(self) -> str:
@@ -123,6 +141,9 @@ class OrchestrationEngine:
         # With a forge, a STAGE-BLOCKED reply opens an issue asking a person for help.
         self.blocked_issues = blocked_issues
         self.clock = clock  # replaceable in tests (deadlines)
+        # Stages that failed this round and roll back to their last good version;
+        # done between rounds, when no stage is running.
+        self._pending_rollbacks: List[tuple[str, str]] = []
         self._validate_dag()
         reviewed = [s.node_id for s in stages if s.review == "pr"]
         if reviewed and forge is None:
@@ -130,6 +151,13 @@ class OrchestrationEngine:
         human = [s.node_id for s in stages if s.executor == "human"]
         if human and forge is None:
             raise ValueError(f"Stages {human} use executor: human, which needs a forge")
+        for spec in stages:
+            if spec.executor == "human" and (
+                spec.fallback_retries is not None or spec.rollback_to != "none" or spec.rollback_command
+            ):
+                raise ValueError(f"Stage '{spec.node_id}': fallback and rollback apply to agent stages only")
+            if spec.rollback_to not in ("none", "last_good"):
+                raise ValueError(f"Stage '{spec.node_id}': rollback_to must be 'none' or 'last_good'")
         for spec in stages:
             if spec.executor == "human":
                 spec.review = "pr"
@@ -250,6 +278,7 @@ class OrchestrationEngine:
                 live_hash = hash_content(current_artifacts[nid])
                 if rec.output_hash and live_hash != rec.output_hash:
                     rec.output_hash = live_hash
+                    self._accept(spec, rec)
                     self.store.upsert_node(rec)
                     changed_nodes.add(nid)
                     self.store.emit_event(run_id, "UPSTREAM_DRIFT_DETECTED", nid)
@@ -320,6 +349,8 @@ class OrchestrationEngine:
         if rec.status != NodeStatus.AWAITING_APPROVAL:
             raise RuntimeError(f"Node '{node_id}' is in state {rec.status}, not AWAITING_APPROVAL")
         rec.status = NodeStatus.COMPLETED
+        if spec is not None:
+            self._accept(spec, rec)
         self.store.upsert_node(rec)
         # Name the exact version approved: a developer may have committed to it since.
         self.store.emit_event(
@@ -401,6 +432,8 @@ class OrchestrationEngine:
 
             # Execute independent stages concurrently (Parallelism + Sync Barrier)
             await asyncio.gather(*(self._execute_stage(run_id, spec, artifacts) for spec in runnable))
+            if self._pending_rollbacks:
+                self._process_rollbacks(run_id, artifacts)
 
     @staticmethod
     def _input_hash(upstream_text: Dict[str, str]) -> str:
@@ -495,10 +528,16 @@ class OrchestrationEngine:
         if spec.entry_gate:
             ok, reason = spec.entry_gate(spec.node_id, upstream_text)
             if not ok:
+                # Nothing to retry: the stage re-runs when an input changes (FAILED
+                # stages are marked STALE then), and a person is asked to fix the input.
                 rec.status = NodeStatus.FAILED
                 rec.last_error = f"Entry gate failed: {reason}"
                 self.store.upsert_node(rec)
                 self.store.emit_event(run_id, "ENTRY_GATE_FAILED", spec.node_id, metadata={"reason": reason})
+                self._report_block(
+                    run_id, spec, f"Entry gate failed: {reason}", None, artifacts,
+                    headline=f"Stage `{spec.node_id}` of run `{run_id}` did not start: its inputs failed its entry gate",
+                )
                 return
 
         if spec.executor == "human":
@@ -553,7 +592,13 @@ class OrchestrationEngine:
         review_feedback: Optional[str] = None,
     ):
         feedback: Optional[str] = review_feedback
-        for attempt in range(1, spec.max_retries + 2):
+        # The agent's attempts (1 + max_retries), then, if configured, the fallback
+        # agent's. Each is the same stage run with other agent settings.
+        schedule = [spec] * (spec.max_retries + 1)
+        if spec.fallback_retries is not None:
+            schedule += [dataclasses.replace(spec, agent_variant="fallback")] * (spec.fallback_retries + 1)
+        for attempt, agent_spec in enumerate(schedule, start=1):
+            fallback = agent_spec.agent_variant == "fallback"
             if self.store.is_safe_stopped(run_id):
                 # Don't leave the stage RUNNING: nothing would ever pick it up again.
                 # STALE makes it re-run (from attempt 1) when the run resumes.
@@ -563,13 +608,22 @@ class OrchestrationEngine:
                 )
                 return
 
+            if fallback and schedule[attempt - 2] is spec:
+                self.store.emit_event(
+                    run_id, "NODE_FALLBACK_STARTED", spec.node_id,
+                    metadata={"attempt": attempt, "after_attempts": attempt - 1, "error": feedback},
+                )
             rec.attempt = attempt
             start_ts = time.time()
             try:
                 seeded = self._seed_upstream(spec, upstream_ctx, staging)
 
-                # 2. Invoke Claude Code Executor
-                reply, rationale = await self.executor(spec, upstream_ctx, feedback, staging)
+                # 2. Invoke Claude Code Executor (with the fallback agent's settings, if
+                # the agent's own attempts are used up). The feedback carries the last
+                # failure, so the fallback starts from what went wrong.
+                reply, rationale = await self.executor(agent_spec, upstream_ctx, feedback, staging)
+                if fallback:
+                    rationale = f"[fallback agent] {rationale}"
 
                 # Seeded upstream files must come back untouched: otherwise the gate
                 # would test code that differs from what was actually accepted upstream.
@@ -622,6 +676,8 @@ class OrchestrationEngine:
                         run_id, spec, rec, artifacts, staging, seeded, output, attempt,
                         rationale, upstream_hashes, start_ts,
                     )
+                    if fallback:
+                        self.store.emit_event(run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id, metadata={"attempt": attempt})
                     return
 
                 # Never overwrite a change someone made to this artifact while we ran.
@@ -644,6 +700,8 @@ class OrchestrationEngine:
                 rec.status = (
                     NodeStatus.AWAITING_APPROVAL if spec.requires_hitl else NodeStatus.COMPLETED
                 )
+                if rec.status == NodeStatus.COMPLETED:
+                    self._accept(spec, rec)
                 self.store.upsert_node(rec)
                 self.store.log_lineage(
                     run_id=run_id,
@@ -660,6 +718,8 @@ class OrchestrationEngine:
                 self.store.emit_event(
                     run_id, event, spec.node_id, duration_ms=duration_ms, metadata={"commit": commit_sha}
                 )
+                if fallback:
+                    self.store.emit_event(run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id, metadata={"attempt": attempt})
                 return
 
             except Exception as err:
@@ -670,36 +730,23 @@ class OrchestrationEngine:
                 )
                 rec.last_error = str(err)
                 self.store.upsert_node(rec)
-                if attempt <= spec.max_retries:
+                # Another attempt by the same agent is a retry; a switch to the
+                # fallback agent is announced when it starts.
+                if attempt < len(schedule) and schedule[attempt] is agent_spec:
                     self.store.emit_event(
-                        run_id, "NODE_RETRY", spec.node_id, metadata={"attempt": attempt, "error": feedback}
+                        run_id, "NODE_RETRY", spec.node_id,
+                        metadata={"attempt": attempt, "error": feedback, "agent": agent_spec.agent_variant},
                     )
-                else:
-                    # 5. Bounded Retries Exhausted -> Try Fallback, else Rollback
-                    if spec.fallback_fn:
-                        fallback_out = await spec.fallback_fn(spec.node_id, feedback)
-                        artifacts[spec.node_id] = fallback_out
-                        if target is None:
-                            self._write_file_artifact(spec, fallback_out)
-                        rec.checkpoint_ref = self._commit_output(
-                            run_id, spec, f"{spec.node_id}: fallback output"
-                        )
-                        rec.output_hash = hash_content(fallback_out)
-                        rec.status = NodeStatus.COMPLETED
-                        self.store.upsert_node(rec)
-                        self.store.emit_event(
-                            run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id,
-                            metadata={"commit": rec.checkpoint_ref},
-                        )
-                        return
 
-                    if spec.rollback_fn:
-                        await spec.rollback_fn(spec.node_id, rec.checkpoint_ref)
-                    rec.status = NodeStatus.ROLLED_BACK
-                    self.store.upsert_node(rec)
-                    self.store.emit_event(
-                        run_id, "NODE_ROLLBACK", spec.node_id, metadata={"error": feedback}
-                    )
+        # 5. Every attempt failed (the fallback's too): the stage is rolled back.
+        # Its failed attempts never reached the workspace; rollback settings may undo more.
+        rec.status = NodeStatus.ROLLED_BACK
+        self.store.upsert_node(rec)
+        if spec.rollback_to == "last_good" or spec.rollback_command:
+            # Restoring changes other stages' files: wait until no stage is running.
+            self._pending_rollbacks.append((spec.node_id, feedback or rec.last_error or ""))
+        else:
+            self.store.emit_event(run_id, "NODE_ROLLBACK", spec.node_id, metadata={"error": feedback})
 
     def _write_file_artifact(self, spec: StageSpec, output: str):
         path = self.workspace_dir / spec.artifact_path
@@ -743,6 +790,228 @@ class OrchestrationEngine:
             metadata={"commits": [c.to_dict() for c in commits], "uncommitted": uncommitted},
         )
         return True
+
+    # -- accepted versions, and rollback to the last good one ------------------
+
+    def _ancestors(self, node_id: str) -> Set[str]:
+        seen: Set[str] = set()
+        stack = list(self.stages[node_id].dependencies)
+        while stack:
+            dep = stack.pop()
+            if dep not in seen:
+                seen.add(dep)
+                stack.extend(self.stages[dep].dependencies)
+        return seen
+
+    def _topo_order(self) -> List[str]:
+        """Stage ids, each after all of its dependencies."""
+        order: List[str] = []
+        placed: Set[str] = set()
+        while len(order) < len(self.stages):
+            for nid, spec in self.stages.items():
+                if nid not in placed and all(d in placed for d in spec.dependencies):
+                    order.append(nid)
+                    placed.add(nid)
+        return order
+
+    def _live_input_hash(self, spec: StageSpec, artifacts: Dict[str, str]) -> str:
+        ids = self._input_ids(spec, artifacts)
+        return self._input_hash({d: artifacts.get(d, "") for d in ids})
+
+    def _accept(self, spec: StageSpec, rec: NodeRecord):
+        """Records the version a stage just accepted (it's now COMPLETED). The caller saves rec.
+
+        If the stage and everything upstream of it are accepted and consistent with
+        each other, and committed, HEAD is remembered as the stage's good commit:
+        the state `rollback: {to: last_good}` returns to.
+        """
+        rec.accepted_input_hash = rec.input_hash
+        rec.accepted_output_hash = rec.output_hash
+        cone = self._ancestors(spec.node_id)
+        paths = [REQUEST_FILENAME] + [self.stages[n].artifact_ref for n in sorted(cone | {spec.node_id})]
+        if self.repo.dirty(paths):
+            return
+        live = self.load_artifacts()
+        if hash_content(live.get(spec.node_id, "")) != rec.output_hash:
+            return
+        if self._live_input_hash(spec, live) != rec.input_hash:
+            return
+        for nid in cone:
+            other = self.store.get_node(rec.run_id, nid)
+            if (
+                other.status != NodeStatus.COMPLETED
+                or other.output_hash != hash_content(live.get(nid, ""))
+                or other.input_hash != self._live_input_hash(self.stages[nid], live)
+            ):
+                return
+        rec.good_commit = self.repo.head()
+
+    def _process_rollbacks(self, run_id: str, artifacts: Dict[str, str]):
+        pending, self._pending_rollbacks = self._pending_rollbacks, []
+        for nid, error in pending:
+            if self.store.is_safe_stopped(run_id):
+                # A rollback acts on the workspace (and maybe beyond): not under SAFE_STOP.
+                self.store.emit_event(
+                    run_id, "NODE_ROLLBACK", nid, metadata={"error": error, "skipped": "SAFE_STOP is on"}
+                )
+                continue
+            self._roll_back(run_id, self.stages[nid], error, artifacts)
+
+    def _roll_back(self, run_id: str, spec: StageSpec, error: str, artifacts: Dict[str, str]):
+        """Undoes what the stage's rollback settings say, after every attempt failed."""
+        nid = spec.node_id
+        rec = self.store.get_node(run_id, nid)
+        meta: Dict[str, object] = {"error": error}
+        if rec.status != NodeStatus.ROLLED_BACK:  # e.g. restored by another stage's rollback
+            meta["skipped"] = f"stage is now {rec.status.value}"
+            self.store.emit_event(run_id, "NODE_ROLLBACK", nid, metadata=meta)
+            return
+        if spec.rollback_command:
+            ok, output = self._run_rollback_command(run_id, spec, rec)
+            meta["command"] = {"ok": ok, "output": output[-2000:]}
+            if not ok:
+                # Effects outside the workspace may still be live: don't pretend otherwise.
+                rec.last_error = f"Rollback command failed ({output[-300:]}); nothing was restored. Last error: {error}"
+                self.store.upsert_node(rec)
+                self.store.emit_event(run_id, "NODE_ROLLBACK", nid, metadata=meta)
+                return
+        if spec.rollback_to == "last_good":
+            not_restored = self._restore_last_good(run_id, spec, rec, error, artifacts, meta)
+            if not_restored:
+                meta["not_restored"] = not_restored
+                rec.last_error = f"Not rolled back to a good version: {not_restored}. Last error: {error}"
+                self.store.upsert_node(rec)
+        self.store.emit_event(run_id, "NODE_ROLLBACK", nid, metadata=meta)
+
+    def _run_rollback_command(self, run_id: str, spec: StageSpec, rec: NodeRecord) -> tuple[bool, str]:
+        cmd = spec.rollback_command
+        for key, value in {
+            "run_id": run_id, "stage": spec.node_id, "good_commit": rec.good_commit or "",
+            "python": sys.executable,
+        }.items():
+            cmd = cmd.replace("{" + key + "}", shlex.quote(value))
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, cwd=self.workspace_dir, capture_output=True, text=True,
+                timeout=spec.rollback_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"timed out after {spec.rollback_timeout:.0f}s"
+        output = f"{proc.stdout}{proc.stderr}".strip()
+        if proc.returncode != 0:
+            return False, output or f"exit status {proc.returncode}"
+        return True, output
+
+    def _restore_last_good(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, error: str,
+        artifacts: Dict[str, str], meta: Dict[str, object],
+    ) -> Optional[str]:
+        """Returns the stage and everything upstream of it to its good commit.
+
+        At that commit they were all accepted and consistent, so each is COMPLETED
+        again there, with no new agent run or approval. Stages elsewhere in the graph
+        are re-checked against the restored files. Returns why it couldn't, or None.
+        """
+        nid = spec.node_id
+        good = rec.good_commit
+        if not good or not self.repo.has_commit(good):
+            return "the stage has no earlier version that was accepted together with its inputs"
+        cone = self._ancestors(nid)
+        changing = sorted(n for n in cone if self.store.get_node(run_id, n).status != NodeStatus.COMPLETED)
+        if changing:
+            return f"upstream stages {changing} are not COMPLETED"
+        members = cone | {nid}
+        paths = [REQUEST_FILENAME] + [self.stages[n].artifact_ref for n in sorted(members)]
+        dirty = self.repo.dirty(paths)
+        if dirty:
+            return f"uncommitted changes to {', '.join(dirty[:5])}"
+
+        before = self.load_artifacts()
+        self.repo.restore(good, paths)
+        sha = self.repo.commit(
+            paths, f"Roll back {nid} and its inputs to {good[:10]}\n\n"
+            f"Every attempt at {nid} failed. Last error: {error[:1000]}", run_id, nid,
+        )
+        if sha:
+            self._publish_base()
+        live = self.load_artifacts()
+        artifacts.clear()
+        artifacts.update(live)
+        head = self.repo.head()
+        reverted = [n for n in [REQUEST_ID] + self._topo_order() if (n in members or n == REQUEST_ID) and before.get(n) != live.get(n)]
+        meta.update({"restored_to": good, "commit": sha, "reverted": reverted})
+
+        for n in self._topo_order():
+            if n not in members:
+                continue
+            r = self.store.get_node(run_id, n)
+            r.status = NodeStatus.COMPLETED
+            r.output_hash = hash_content(live.get(n, ""))
+            r.input_hash = self._live_input_hash(self.stages[n], live)
+            r.accepted_input_hash, r.accepted_output_hash = r.input_hash, r.output_hash
+            r.good_commit = head
+            if n in reverted:
+                r.checkpoint_ref = head
+                r.last_error = f"Rolled back to {good[:10]} after {nid} failed every attempt"
+                self.store.log_lineage(
+                    run_id=run_id, node_id=n, attempt=0, prompt_hash="rollback", upstream_hashes={},
+                    artifact_path=self.stages[n].artifact_ref,
+                    rationale=f"Rolled back to {good[:10]}: {nid} failed every attempt ({error[:300]})",
+                    commit_sha=head, author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
+                )
+            if n == nid:
+                r.last_error = f"Rolled back to its last good version ({good[:10]}) after every attempt failed: {error}"
+            self.store.upsert_node(r)
+
+        # Work in progress on the failed version goes too.
+        pr = self._open_pr(run_id, spec)
+        if pr:
+            self.forge.close(pr.number, f"Closed: every attempt failed, and `{nid}` was rolled back to `{good[:10]}`.")
+            pr.state = CLOSED
+            self.store.upsert_stage_pr(pr)
+        task = self.store.get_task(run_id, nid)
+        if task and task.kind == "blocked" and task.state == "OPEN":
+            self._finish_task(
+                run_id, task, f"`{nid}` was rolled back to its last good version (`{good[:10]}`); "
+                f"the change that blocked it was reverted.", "BLOCK_ROLLED_BACK",
+            )
+        self._recheck_after_rollback(run_id, nid, members, live)
+        return None
+
+    def _recheck_after_rollback(self, run_id: str, failed: str, members: Set[str], live: Dict[str, str]):
+        """Brings stages outside the rolled-back ones in line with the restored files.
+
+        A stage whose accepted version was built on exactly these inputs is COMPLETED
+        again (e.g. stages after the failed one, set STALE by the change that was
+        reverted). One whose inputs no longer match what it was built on is STALE.
+        """
+        for nid in self._topo_order():
+            if nid in members:
+                continue
+            spec = self.stages[nid]
+            rec = self.store.get_node(run_id, nid)
+            live_in = self._live_input_hash(spec, live)
+            live_out = hash_content(live[nid]) if nid in live else None
+            task = self.store.get_task(run_id, nid)
+            busy = self._open_pr(run_id, spec) or (task and task.kind == "assignment" and task.state == "OPEN")
+            deps_done = all(self.store.get_node(run_id, d).status == NodeStatus.COMPLETED for d in spec.dependencies)
+            if (
+                rec.status in (NodeStatus.STALE, NodeStatus.FAILED, NodeStatus.ROLLED_BACK)
+                and deps_done and not busy and rec.accepted_output_hash
+                and rec.accepted_input_hash == live_in and rec.accepted_output_hash == live_out
+            ):
+                rec.status = NodeStatus.COMPLETED
+                rec.input_hash, rec.output_hash = live_in, live_out
+                rec.last_error = None
+                self.store.upsert_node(rec)
+                self.store.emit_event(run_id, "NODE_RESTORED", nid, metadata={"rolled_back": failed})
+            elif rec.status in (
+                NodeStatus.COMPLETED, NodeStatus.AWAITING_APPROVAL, NodeStatus.AWAITING_HUMAN,
+                NodeStatus.FAILED, NodeStatus.ROLLED_BACK,
+            ) and rec.input_hash != live_in:
+                rec.status = NodeStatus.STALE
+                self.store.upsert_node(rec)
+                self.store.emit_event(run_id, "NODE_MARKED_STALE", nid, metadata={"rolled_back": failed})
 
     # -- stages delivered as pull requests (review: pr) -----------------------
 
@@ -833,6 +1102,7 @@ class OrchestrationEngine:
             artifacts[nid] = output
             rec.checkpoint_ref = self.repo.head()
             rec.status = NodeStatus.COMPLETED
+            self._accept(spec, rec)
             self.store.upsert_node(rec)
             self.store.log_lineage(
                 run_id=run_id, node_id=nid, attempt=attempt, prompt_hash=rec.input_hash,
@@ -1019,6 +1289,7 @@ class OrchestrationEngine:
         rec.checkpoint_ref = status.merge_sha or self.repo.head()
         rec.output_hash = hash_content(self.load_artifacts().get(nid, ""))
         rec.last_error = None
+        self._accept(spec, rec)
         self.store.upsert_node(rec)
         pr.state = MERGED
         self.store.upsert_stage_pr(pr)
@@ -1281,12 +1552,14 @@ class OrchestrationEngine:
         self.store.emit_event(run_id, event, task.node_id, metadata={"number": task.number, **(metadata or {})})
 
     def _report_block(
-        self, run_id: str, spec: StageSpec, reason: str, kept: Optional[str], artifacts: Dict[str, str]
+        self, run_id: str, spec: StageSpec, reason: str, kept: Optional[str], artifacts: Dict[str, str],
+        headline: Optional[str] = None,
     ):
         """Asks a person for help with a blocked stage, on a new or the existing issue."""
         if not (self.forge and self.blocked_issues):
             return
         nid = spec.node_id
+        headline = headline or f"The agent for stage `{nid}` of run `{run_id}` stopped and asked for help"
         files = f"Working files from the attempt are kept in `{kept}` in the run workspace.\n\n" if kept else ""
         task = self.store.get_task(run_id, nid)
         if task and task.kind == "blocked" and task.state == "OPEN":
@@ -1297,7 +1570,7 @@ class OrchestrationEngine:
             return
         base = self.repo.head()
         body = (
-            f"The agent for stage `{nid}` of run `{run_id}` stopped and asked for help:\n\n> {reason}\n\n"
+            f"{headline}:\n\n> {reason}\n\n"
             f"{files}"
             f"Its inputs, as of commit `{base[:10]}` on `{self.repo.current_branch()}`:\n"
             f"{self._inputs_list(spec, self._input_ids(spec, artifacts))}\n\n"

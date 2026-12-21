@@ -50,7 +50,9 @@ whatever depends on it.
 2. **Every accepted stage output is a commit**, authored by
    `SDLC Orchestrator <orchestrator@localhost>` and carrying the trailers
    `Orchestrator-Run` and `Orchestrator-Stage`. The SHA becomes the stage's
-   `checkpoint_ref`, is stored in lineage, and is passed to `rollback_fn`.
+   `checkpoint_ref` and is stored in lineage. (It was also passed to
+   `rollback_fn`, since replaced by the YAML setting `rollback: {to: last_good}`,
+   which restores a recorded good commit.)
    Single-file artifacts are now written and committed by the engine, not by
    the CLI after the run.
 3. **Any other commit touching a stage's artifact is an external change.** At

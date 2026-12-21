@@ -37,6 +37,12 @@ stages:
     artifact: architecture.md
     requires_hitl: true
     max_retries: 2
+    # Checked before the agent starts. Requirements a person committed never passed
+    # the requirements stage's exit gate, so this stage states what it needs.
+    entry_gate:
+      requirements:
+        must_match: ['^\W*FR-1\b']
+        must_not_match: ['\bTBD\b']
     agent:
       role: "Principal Systems Architect"
       allowed_tools: ["Read", "Write"]
@@ -56,6 +62,17 @@ stages:
     # Code goes through review like a developer's: a PR, merged on approval.
     review: pr
     max_retries: 2
+    # After 3 failed attempts: 2 more with a different model and role, through the
+    # same guard and gates.
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    # If those fail too: return this stage, the architecture, the requirements and the
+    # request to the last commit at which they were all accepted together.
+    rollback:
+      to: last_good
     agent:
       role: "Senior Software Engineer"
       allowed_tools: ["Read", "Write", "Edit", "Bash"]
@@ -111,6 +128,11 @@ stages:
     artifact: release.json
     requires_hitl: true
     max_retries: 1
+    entry_gate:
+      testing:
+        required_files: ["test_report.txt"]
+      documentation:
+        min_length: 40
     agent:
       role: "Release Governance Lead"
       allowed_tools: ["Read", "Write"]

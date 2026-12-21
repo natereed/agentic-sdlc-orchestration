@@ -30,6 +30,12 @@ class NodeRecord:
     checkpoint_ref: Optional[str] = None  # e.g., git commit SHA
     last_error: Optional[str] = None
     updated_at: float = field(default_factory=time.time)
+    # The inputs and output of the version last accepted (COMPLETED), and the last
+    # commit at which that version and everything upstream of it were accepted and
+    # consistent: what `rollback: {to: last_good}` restores.
+    accepted_input_hash: Optional[str] = None
+    accepted_output_hash: Optional[str] = None
+    good_commit: Optional[str] = None
 
 
 @dataclass
@@ -98,6 +104,9 @@ class StateStore:
                     checkpoint_ref TEXT,
                     last_error TEXT,
                     updated_at REAL,
+                    accepted_input_hash TEXT,
+                    accepted_output_hash TEXT,
+                    good_commit TEXT,
                     PRIMARY KEY (run_id, node_id)
                 );
                 CREATE TABLE IF NOT EXISTS decision_lineage (
@@ -160,6 +169,11 @@ class StateStore:
             for column in ("commit_sha", "author"):
                 if column not in have:
                     self.conn.execute(f"ALTER TABLE decision_lineage ADD COLUMN {column} TEXT")
+            # Databases created before rollback to the last good version.
+            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(node_states)")}
+            for column in ("accepted_input_hash", "accepted_output_hash", "good_commit"):
+                if column not in have:
+                    self.conn.execute(f"ALTER TABLE node_states ADD COLUMN {column} TEXT")
 
     def create_run(self, run_id: str, node_ids: List[str]):
         now = time.time()
@@ -190,6 +204,9 @@ class StateStore:
             checkpoint_ref=row["checkpoint_ref"],
             last_error=row["last_error"],
             updated_at=row["updated_at"],
+            accepted_input_hash=row["accepted_input_hash"],
+            accepted_output_hash=row["accepted_output_hash"],
+            good_commit=row["good_commit"],
         )
 
     def upsert_node(self, record: NodeRecord):
@@ -197,12 +214,15 @@ class StateStore:
         with self.conn:
             self.conn.execute(
                 """INSERT INTO node_states
-                   (run_id, node_id, status, attempt, input_hash, output_hash, checkpoint_ref, last_error, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   (run_id, node_id, status, attempt, input_hash, output_hash, checkpoint_ref, last_error,
+                    updated_at, accepted_input_hash, accepted_output_hash, good_commit)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(run_id, node_id) DO UPDATE SET
                    status=excluded.status, attempt=excluded.attempt, input_hash=excluded.input_hash,
                    output_hash=excluded.output_hash, checkpoint_ref=excluded.checkpoint_ref,
-                   last_error=excluded.last_error, updated_at=excluded.updated_at""",
+                   last_error=excluded.last_error, updated_at=excluded.updated_at,
+                   accepted_input_hash=excluded.accepted_input_hash,
+                   accepted_output_hash=excluded.accepted_output_hash, good_commit=excluded.good_commit""",
                 (
                     record.run_id,
                     record.node_id,
@@ -213,6 +233,9 @@ class StateStore:
                     record.checkpoint_ref,
                     record.last_error,
                     record.updated_at,
+                    record.accepted_input_hash,
+                    record.accepted_output_hash,
+                    record.good_commit,
                 ),
             )
 
