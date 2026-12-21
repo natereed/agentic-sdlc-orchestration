@@ -286,7 +286,7 @@ rows = store.conn.execute("SELECT node_id FROM decision_lineage WHERE prompt_has
 check("R1 lineage rows for each reverted stage", [r[0] for r in rows] == ["req", "arch"], [r[0] for r in rows])
 check("R1 impl says it was rolled back", node(store, "impl").status == NodeStatus.COMPLETED
       and node(store, "impl").last_error.startswith("Rolled back to its last good version"))
-check("R1 metrics count the rollback", store.compute_metrics("r")["rollback_count"] == 1)
+check("R1 metrics count the rollback", store.compute_metrics("r")["reliability"]["rollbacks"] == 1)
 state = run(eng)
 check("R2 a later run has nothing to do (consistent state, no drift)", state == "COMPLETED"
       and ex.count("req") == calls_before["req"] + 1 and len(events(store, "UPSTREAM_DRIFT_DETECTED")) == 0, state)

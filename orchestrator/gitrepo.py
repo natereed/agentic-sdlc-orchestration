@@ -18,6 +18,9 @@ ORCHESTRATOR_NAME = "SDLC Orchestrator"
 ORCHESTRATOR_EMAIL = "orchestrator@localhost"
 STAGE_TRAILER = "Orchestrator-Stage"
 RUN_TRAILER = "Orchestrator-Run"
+# '<seq>:<hash>' of the run's audit chain when the commit was made: git history
+# (pushed elsewhere) then vouches for the log up to that event.
+AUDIT_TRAILER = "Orchestrator-Audit"
 
 # Staging, blocked-file copies and promote's swap folders live inside the
 # workspace but are never part of an artifact's history.
@@ -63,6 +66,8 @@ class Commit:
 class RunRepo:
     def __init__(self, root: Path):
         self.root = Path(root)
+        # Set by the engine: returns the audit chain head to anchor in each commit.
+        self.audit_anchor: Optional[Callable[[], Optional[str]]] = None
 
     def _git(self, *args: str, input_text: Optional[str] = None, cwd: Optional[Path] = None) -> str:
         proc = subprocess.run(
@@ -137,9 +142,29 @@ class RunRepo:
             return None
         return self._commit(message, run_id, stage, extra=["--", *known])
 
-    @staticmethod
-    def _message(message: str, run_id: str, stage: str) -> str:
-        return f"{message}\n\n{RUN_TRAILER}: {run_id}\n{STAGE_TRAILER}: {stage}\n"
+    def _message(self, message: str, run_id: str, stage: str) -> str:
+        trailers = f"{RUN_TRAILER}: {run_id}\n{STAGE_TRAILER}: {stage}\n"
+        anchor = self.audit_anchor() if self.audit_anchor else None
+        if anchor:
+            trailers += f"{AUDIT_TRAILER}: {anchor}\n"
+        return f"{message}\n\n{trailers}"
+
+    def audit_anchors(self) -> List[Tuple[str, int, str]]:
+        """(commit, seq, hash) for every commit on any branch with an Orchestrator-Audit trailer."""
+        if self.head() is None or not (self.root / ".git").exists():
+            return []
+        out = self._git("log", "--all", f"--format=%H{_FIELD}%(trailers:key={AUDIT_TRAILER},valueonly,separator=%x2C){_RECORD}")
+        anchors = []
+        for record in out.split(_RECORD):
+            record = record.strip("\n")
+            if not record or _FIELD not in record:
+                continue
+            sha, value = record.split(_FIELD)
+            for item in filter(None, (v.strip() for v in value.split(","))):
+                seq, _, digest = item.partition(":")
+                if seq.isdigit() and digest:
+                    anchors.append((sha, int(seq), digest))
+        return anchors
 
     @staticmethod
     def _identity() -> List[str]:

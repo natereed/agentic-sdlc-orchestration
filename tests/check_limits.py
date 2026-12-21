@@ -119,8 +119,8 @@ check("T1 retry is told it timed out", "timed out after 1s" in (ex.calls[1][2] o
 calls = events(store, "AGENT_CALL", "a")
 check("T1 AGENT_TIMEOUT and AGENT_CALL outcomes recorded", len(events(store, "AGENT_TIMEOUT", "a")) == 1
       and [c["outcome"] for c in calls] == ["timeout", "ok"], calls)
-check("T1 metrics count calls and timeouts", store.compute_metrics("r")["agent_calls"] == 2
-      and store.compute_metrics("r")["agent_timeouts"] == 1)
+check("T1 metrics count calls and timeouts", store.compute_metrics("r")["agents"]["calls"] == 2
+      and store.compute_metrics("r")["agents"]["timeouts"] == 1)
 
 # T2. A shell check that hangs is killed, with what it started.
 marker = Path(tempfile.mkdtemp()) / "survived"

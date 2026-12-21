@@ -12,7 +12,8 @@ What it provides:
 - **Code review through pull requests.** Stages marked `review: pr` don't commit to the run's branch: their output goes on a branch and a PR. Approval merges it; "changes requested" sends the review back to the agent, which pushes a revision. PRs live on a built-in local forge or on GitHub.
 - **People as executors.** A stage marked `executor: human` is assigned to a person through an issue, with a brief, a branch and a due date. Each push is checked with the stage's exit gate; once it passes, the work is reviewed and merged as a PR. A blocked agent opens an issue asking for help, which closes itself once a fix gets the stage past the block.
 - **Approval roles and separation of duties.** A gate can require a role, a number of distinct approvers, and approvers who weren't involved: not whoever wrote the request, committed to the work, or built or approved a stage it depends on. Refused, recorded and bypassed approvals are all in the audit log.
-- **Human approval gates, lineage and an audit log**, all in SQLite.
+- **Human approval gates, lineage and a tamper-evident audit log**, all in SQLite. Each audit event is hash-chained to the one before, and each orchestrator commit records the chain's head, so an edited, removed or rewritten event shows up in `cli.py audit verify`.
+- **Reliability metrics** from the audit log: success and first-pass rates, retry, fallback and rollback rates, failure causes, incidents and MTTR, and end-to-end latency split into agent time, approval waits and people's work, per run or across runs.
 
 ---
 
@@ -25,6 +26,7 @@ What it provides:
 - [Failure modes, walked through](#failure-modes-walked-through)
 - [Workflow YAML reference](#workflow-yaml-reference)
 - [CLI reference](#cli-reference)
+- [Metrics and the audit log](#metrics-and-the-audit-log)
 - [On-disk layout and state](#on-disk-layout-and-state)
 - [Known limitations](#known-limitations)
 - [Code map](#code-map)
@@ -80,6 +82,7 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_limits.py` | Timeouts, stage and run budgets, stopping one run, the live executor's budget flag and cleanup (#9, #10) |
 | `check_usage.py` | Pausing on a usage limit, and cost labels (#9) |
 | `check_approvals.py` | Approval roles, approver counts and separation of duties, including the CLI (#16) |
+| `check_audit.py` | The hash chain and its git anchors against each kind of tampering, concurrent writers, old databases; the metrics and `audit`/`metrics` commands |
 
 ---
 
@@ -635,13 +638,64 @@ Placeholders in `shell_check`:
 | `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
 | `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages and what each gate with `approval` rules still needs |
 | `history --run-id ID [--node STAGE]` | Shows who changed each artifact: agent attempts and developer commits, with SHAs and authors |
-| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover, end-to-end latency, agent calls, timeouts, estimated agent spend, and rejected and bypassed approvals |
+| `metrics --run-id ID [--json]` | Reliability, latency, agent and governance metrics for a run, with a per-stage table; `--json` for everything |
+| `metrics --all [--json]` | The same reliability figures across every run in the state database |
+| `audit verify --run-id ID \| --all` | Recomputes the audit log's hash chain and checks it against the anchors in the run's git commits; exits 1 if anything was changed, removed or added |
+| `audit export --run-id ID [--out PATH]` | Writes the run's audit events, with their hashes, as JSON lines |
 | `stop --run-id ID [--reason TEXT] [--by WHO] [--clear]` | Stops one run, cancelling a running agent call within seconds; `--clear` lets it run again |
 | `stop [--clear]` | Sets or clears the global SAFE_STOP, for every run |
 | `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
 | `demo-people` | Runs the case 3 walkthrough on `workflows/sdlc-threat-model.yaml`. It resets `demo-people-001` and `.orchestrator/demo_people_state.db` |
 
 `run`, `approve`, `rerun` and `status` also accept `--workflow PATH` (default `workflows/sdlc.yaml`). `run`, `approve` and `rerun` exit with status 1 if an artifact has uncommitted changes (#12).
+
+---
+
+## Metrics and the audit log
+
+### Metrics
+
+Every figure is computed from the run's audit events. A *stage execution* is one go at a stage, from `NODE_STARTED` to `NODE_FINISHED`: all its attempts, retries and fallback. `NODE_FINISHED` records how it ended:
+
+| Outcome | Stage status afterwards | Meaning |
+|---|---|---|
+| `passed` | `COMPLETED` or `AWAITING_APPROVAL` | Passed its gates (approval may still be pending) |
+| `failed` | `ROLLED_BACK` | Every attempt failed |
+| `blocked` | `FAILED` | The agent blocked (#3), or a PR was refused |
+| `interrupted` | `STALE` | Stopped, paused for a usage limit, out of run budget, or overtaken by a commit. Not counted for or against success |
+
+| Metric | Definition |
+|---|---|
+| `success_rate` | passed / (passed + failed + blocked) |
+| `first_pass_rate` | executions that passed on attempt 1, over the same denominator |
+| `attempts_per_execution`, `retry_rate`, `rollback_rate` | attempts, `NODE_RETRY` and `NODE_ROLLBACK` per execution |
+| `fallbacks`, `fallback_successes`, `rollbacks_restored` | fallback agents started and succeeded (#2); rollbacks that restored a last good version |
+| `failed_attempt_causes` | every failed attempt (`ATTEMPT_FAILED`) by cause: `exit_gate`, `policy`, `timeout`, `agent_error`, `no_output`, `read_only_modified`, `other` |
+| `incidents`, `incidents_open`, `mttr_seconds` | An incident starts when a stage fails, blocks, fails its entry gate, or a person's delivery fails its checks. It ends when the stage next passes its gates (or is restored by a rollback). MTTR is the mean time from start to end. Approval waits don't count |
+| `end_to_end_seconds` | First event to `WORKFLOW_COMPLETED` (unset until the run completes); `elapsed_seconds` is first to latest event |
+| `agent_seconds`, `approval_wait_seconds`, `human_work_seconds` | Time in agent calls (summed, so parallel stages overlap); from passing the gates to approval; from assignment to a passing delivery |
+| `agents` | calls, timeouts, usage-limit pauses, budget stops, estimated spend (API-equivalent, #9) |
+| `governance` | approvals, refused and bypassed approvals (#16), policy violations, developer commits, upstream and request changes, stops |
+
+`metrics --all` adds executions and outcomes across runs, and weights MTTR by each run's recovered incidents.
+
+### The audit log is hash-chained
+
+Each event in `audit_events` has a per-run `seq`, the previous event's hash, and its own `hash`: SHA-256 over the previous hash and the event exactly as stored (run, seq, stage, type, duration, metadata, timestamp). The first event's "previous hash" is derived from the run id. Appends take a write lock on the database, so concurrent writers can't fork the chain.
+
+Each commit the orchestrator makes (stage outputs, merges, rollbacks) carries an `Orchestrator-Audit: <seq>:<hash>` trailer with the chain's head at that moment. Git history, especially once pushed, is a record the state database can't rewrite. `cli.py audit verify` checks:
+
+| Tampering | Detected by |
+|---|---|
+| An event's contents changed | its hash no longer matches |
+| An event removed | a gap in `seq` |
+| An event inserted, or one added without a hash | the next event's previous hash doesn't match; an unchained event after the chain began |
+| The newest events removed | a commit's anchor names a `seq` that's gone |
+| The whole chain recomputed after an edit | a commit's anchor has a different hash for that `seq` |
+
+Events from before the chain existed (databases from earlier versions) are reported as unprotected, not as tampering; `verify` says `UNPROTECTED` for a run with none chained.
+
+**Demo:** step 12 of `cli.py demo` verifies the run's log against its commits.
 
 ---
 
@@ -672,7 +726,7 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 | `stage_tasks` | Each stage's assignment or blocked-stage issue: number, URL, branch, base commit, state, the last commit checked, due date, whether it was escalated, and the blocked reason |
 | `approvals` | Each accepted approval of a gated stage: the commit approved, the identity given, the person it matched, and whether it came from `approve` or a PR |
 | `local_prs`, `local_issues`, `local_pr_activity` | The local forge: PRs and issues (one numbering, as on GitHub), and their reviews, comments and checks |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVAL_RECORDED`, `HITL_APPROVED`, `APPROVAL_REJECTED`, `APPROVAL_BYPASSED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `AGENT_CALL`, `AGENT_TIMEOUT`, `USAGE_LIMIT_REACHED`, `STAGE_BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `RUN_STOPPED`, `RUN_RESUMED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `NODE_STARTED`, `NODE_FINISHED`, `ATTEMPT_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVAL_RECORDED`, `HITL_APPROVED`, `APPROVAL_REJECTED`, `APPROVAL_BYPASSED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `AGENT_CALL`, `AGENT_TIMEOUT`, `USAGE_LIMIT_REACHED`, `STAGE_BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `RUN_STOPPED`, `RUN_RESUMED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata, and hash-chained per run (`seq`, `prev_hash`, `hash`) |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -697,9 +751,11 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
 - **Rollback to the last good version needs no approval.** It only returns to versions that were all accepted, approvals included, but it does revert newer approved work upstream, and the request, without asking anyone. Its scope is the failed stage and what's upstream of it; other stages are re-checked, not reverted. It acts on the run workspace only: undoing anything outside is up to `rollback.command`.
 - **Runs from before rollback support have no good commits.** A stage gets one when it's next accepted; until then `rollback: {to: last_good}` is skipped with the reason recorded.
+- **The audit log is tamper-evident, not tamper-proof.** Anyone who can write the state database can rewrite the whole chain consistently; only the git anchors expose that, and only for events up to the run's latest orchestrator commit. Later events (typically the final approvals) are covered by the chain alone: keep `audit verify`'s head, or an `audit export`, somewhere else (a release ticket) to cover them. Anchors are as trustworthy as the git history holding them: pushed to a protected branch, they're hard to change; in a local repo, they can be rewritten too. The chain isn't keyed (no HMAC or signatures).
 - **Metric caveats.**
-  - The mean time to recover only measures from `NODE_MARKED_STALE` to `NODE_COMPLETED`, so it includes time spent waiting for a human.
-  - Blocked and rolled-back stages aren't counted.
+  - Runs from before execution events were recorded report no executions, outcomes or MTTR; their counts of retries, rollbacks, approvals and the like still hold.
+  - Agent time is summed over calls, so stages running in parallel count twice.
+  - An incident ends when the stage next passes its gates, not when a person approves it.
 - **One process per run.** There's no locking, so two CLI processes working on the same run will conflict. Recovery from crashes depends on this: a starting process treats any `RUNNING` stage as abandoned, which would be wrong if another process were still working on it.
 - **Prompt and simulator limits.** Upstream file lists are capped at 200 paths per dependency in the prompt. The simulator only knows the stage IDs in `sdlc.yaml` (`demo-people` adds a blocking tester).
 
@@ -715,7 +771,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place, and shell commands that can be killed with what they started |
-| `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, agent spend, stopping a run, SAFE_STOP |
+| `orchestrator/state.py` | The SQLite store: node states, lineage, the hash-chained audit log and its verification, metrics, agent spend, stopping a run, SAFE_STOP |
 | `tests/` | Check scripts and `run_all.py` (see [Tests](#tests)) |
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |

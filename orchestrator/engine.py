@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import functools
 import re
 import shlex
 import shutil
@@ -120,6 +121,35 @@ class UsageLimitReached(Exception):
         super().__init__(message)
         self.resets = resets
         self.cost_usd = cost_usd
+
+
+# How a stage execution ended (NODE_FINISHED), by the stage's status afterwards.
+EXECUTION_OUTCOMES = {
+    NodeStatus.COMPLETED: "passed",          # accepted, or unchanged (PR_SKIPPED)
+    NodeStatus.AWAITING_APPROVAL: "passed",  # passed its gates; waiting for a person
+    NodeStatus.ROLLED_BACK: "failed",        # every attempt failed
+    NodeStatus.FAILED: "blocked",            # the agent blocked, or a PR was refused
+    NodeStatus.STALE: "interrupted",         # stopped, paused, out of budget, or overtaken by a commit
+    NodeStatus.PENDING: "interrupted",
+}
+
+
+def failure_cause(err: Exception) -> str:
+    """A failed attempt's cause, for metrics (ATTEMPT_FAILED)."""
+    text = str(err)
+    if text.startswith("Policy violation"):
+        return "policy"
+    if text.startswith("Exit gate failed"):
+        return "exit_gate"
+    if isinstance(err, AgentTimeout):
+        return "timeout"
+    if text.startswith("Claude CLI error") or type(err).__name__ == "AgentError":
+        return "agent_error"
+    if text.startswith("No files matching"):
+        return "no_output"
+    if "read-only" in text:
+        return "read_only_modified"
+    return "other"
 
 
 class ApprovalRefused(RuntimeError):
@@ -473,6 +503,10 @@ class OrchestrationEngine:
             artifacts = self.load_artifacts()
         self.store.create_run(run_id, list(self.stages.keys()))
         fresh = not (self.workspace_dir / ".git").exists()
+        # Each orchestrator commit records the audit chain's head (Orchestrator-Audit).
+        anchor = functools.partial(self.store.chain_head, run_id)
+        for repo in {id(r): r for r in (self.repo, getattr(self.forge, "repo", None)) if r}.values():
+            repo.audit_anchor = anchor
         self.repo.ensure(run_id)
         if fresh and (self.workspace_dir / REQUEST_FILENAME).exists():
             # The request was adopted by the workspace's first commit: record who wrote it.
@@ -650,6 +684,11 @@ class OrchestrationEngine:
         rec.status = NodeStatus.RUNNING
         rec.input_hash = self._input_hash(upstream_text)
         self.store.upsert_node(rec)
+        attempts_allowed = (spec.max_retries + 1) + (
+            0 if spec.fallback_retries is None else spec.fallback_retries + 1
+        )
+        self.store.emit_event(run_id, "NODE_STARTED", spec.node_id, metadata={"attempts_allowed": attempts_allowed})
+        started = time.monotonic()
 
         # Private working folder for this stage. Folder stages start from the last
         # accepted version so the agent can edit rather than regenerate. Retries
@@ -680,6 +719,12 @@ class OrchestrationEngine:
             )
         finally:
             shutil.rmtree(stage_root, ignore_errors=True)
+            # One record per execution, for metrics: how it ended and after how many attempts.
+            self.store.emit_event(
+                run_id, "NODE_FINISHED", spec.node_id, duration_ms=(time.monotonic() - started) * 1000,
+                metadata={"outcome": EXECUTION_OUTCOMES.get(rec.status, "aborted"),
+                          "status": rec.status.value, "attempts": rec.attempt},
+            )
 
     async def _attempt_stage(
         self,
@@ -864,6 +909,10 @@ class OrchestrationEngine:
                 return
             except Exception as err:
                 stage_spent += getattr(err, "cost_usd", 0) or 0
+                self.store.emit_event(run_id, "ATTEMPT_FAILED", spec.node_id, metadata={
+                    "attempt": attempt, "agent": agent_spec.agent_variant,
+                    "cause": failure_cause(err), "error": str(err)[:500],
+                })
                 # Keep the review in front of the agent on every retry, not just the first.
                 feedback = (
                     f"{review_feedback}\n\nYour last revision also failed validation: {err}"

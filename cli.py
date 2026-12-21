@@ -636,7 +636,7 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     print_history(store, run_id)
 
     print("\n=== STEP 10: Reliability & Observability Metrics ===")
-    print(json.dumps(store.compute_metrics(run_id), indent=2))
+    print_metrics(store.compute_metrics(run_id))
 
     print("\n=== STEP 11: Audit Event Log (PR Events) ===")
     rows = store.conn.execute(
@@ -646,6 +646,9 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     ).fetchall()
     for r in rows:
         print(f"  [{r['event_type']:<22}] node={str(r['node_id']):<18} meta={r['metadata'][:110]}")
+
+    print("\n=== STEP 12: Audit Log Integrity (Hash Chain, Anchored in Git Commits) ===")
+    print_audit_check(store, run_id, RunRepo(run_dir))
 
 
 class PeopleDemoExecutor(SimulatedClaudeExecutor):
@@ -870,8 +873,18 @@ def main():
     p_hist = sub.add_parser("history", help="Show who changed each artifact: agent attempts and developer commits")
     p_hist.add_argument("--run-id", default="run-001")
     p_hist.add_argument("--node", help="Only this stage")
-    p_met = sub.add_parser("metrics", help="Show reliability, retry, rollback, and MTTR metrics")
+    p_met = sub.add_parser("metrics", help="Show reliability, latency, agent and governance metrics")
     p_met.add_argument("--run-id", default="run-001")
+    p_met.add_argument("--all", action="store_true", help="Across every run in the state database")
+    p_met.add_argument("--json", action="store_true", help="Everything, as JSON")
+    p_aud = sub.add_parser("audit", help="Check or export the hash-chained audit log")
+    aud_sub = p_aud.add_subparsers(dest="audit_cmd", required=True)
+    p_ver = aud_sub.add_parser("verify", help="Recompute the chain and compare it with the anchors in git commits")
+    p_ver.add_argument("--run-id", default="run-001")
+    p_ver.add_argument("--all", action="store_true", help="Every run in the state database")
+    p_exp = aud_sub.add_parser("export", help="Write the run's events, with their hashes, as JSON lines")
+    p_exp.add_argument("--run-id", default="run-001")
+    p_exp.add_argument("--out", help="File to write (default: stdout)")
     p_stop = sub.add_parser(
         "stop", help="Stop one run (--run-id), or every run (the global SAFE_STOP); --clear to resume"
     )
@@ -956,7 +969,25 @@ def main():
     elif args.cmd == "history":
         print_history(store, args.run_id, args.node)
     elif args.cmd == "metrics":
-        print(json.dumps(store.compute_metrics(args.run_id), indent=2))
+        metrics = store.compute_metrics_all() if args.all else store.compute_metrics(args.run_id)
+        if args.json:
+            print(json.dumps(metrics, indent=2))
+        else:
+            (print_metrics_all if args.all else print_metrics)(metrics)
+    elif args.cmd == "audit":
+        if args.audit_cmd == "verify":
+            runs = store.run_ids() if args.all else [args.run_id]
+            if not args.all and not store.run_exists(args.run_id):
+                sys.exit(f"No run '{args.run_id}'.")
+            results = [print_audit_check(store, rid, RunRepo(WORKSPACE_DIR / rid)) for rid in runs]
+            sys.exit(0 if all(results) else 1)
+        rows = store.audit_rows(args.run_id)
+        lines = [json.dumps({k: r[k] for k in r.keys()}, sort_keys=True) for r in rows]
+        if args.out:
+            Path(args.out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            print(f"Wrote {len(lines)} events to {args.out}. Check them with: cli.py audit verify --run-id {args.run_id}")
+        else:
+            print("\n".join(lines))
     elif args.cmd in ("run", "approve", "rerun"):
         run_dir = WORKSPACE_DIR / args.run_id
         engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
@@ -1003,6 +1034,75 @@ def refuse_pr_approval(engine: OrchestrationEngine, store: StateStore, run_id: s
                 "approver": who, "reason": refusal, "commit": engine.repo.rev(branch), "pr": number, "via": "cli",
             })
             sys.exit(f"{who} can't approve PR #{number} ('{spec.node_id}'): {refusal}")
+
+
+def _seconds(value: Optional[float]) -> str:
+    if value is None:
+        return "-"
+    if value < 120:
+        return f"{value:.1f}s"
+    return f"{value / 60:.1f}m" if value < 7200 else f"{value / 3600:.1f}h"
+
+
+def _pct(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value * 100:.0f}%"
+
+
+def print_metrics(m: dict):
+    rel, lat, ag, gov = m["reliability"], m["latency"], m["agents"], m["governance"]
+    out = rel["outcomes"]
+    print(f"Run {m['run_id']}: {m['stages_completed']} stages completed")
+    print(f"\nReliability ({rel['executions']} stage executions: {out['passed']} passed, {out['failed']} failed, "
+          f"{out['blocked']} blocked, {out['interrupted']} interrupted)")
+    print(f"  success rate {_pct(rel['success_rate'])}   first-pass rate {_pct(rel['first_pass_rate'])}   "
+          f"attempts per execution {rel['attempts_per_execution'] or '-'}")
+    print(f"  retries {rel['retries']} ({_pct(rel['retry_rate'])} of executions)   fallbacks {rel['fallbacks']} "
+          f"({rel['fallback_successes']} succeeded)   rollbacks {rel['rollbacks']} ({rel['rollbacks_restored']} restored)")
+    causes = ", ".join(f"{k} {v}" for k, v in rel["failed_attempt_causes"].items()) or "none"
+    print(f"  failed attempts by cause: {causes}")
+    print(f"  incidents {rel['incidents']} ({rel['incidents_open']} open)   MTTR {_seconds(rel['mttr_seconds'])}")
+    print(f"\nLatency: end to end {_seconds(lat['end_to_end_seconds'])} (elapsed {_seconds(lat['elapsed_seconds'])}); "
+          f"agents {_seconds(lat['agent_seconds'])}, waiting for approval {_seconds(lat['approval_wait_seconds'])}, "
+          f"people's work {_seconds(lat['human_work_seconds'])}")
+    print(f"Agents: {ag['calls']} calls, {ag['timeouts']} timeouts, {ag['usage_limit_pauses']} usage-limit pauses, "
+          f"est. ${ag['cost_usd_est']:.2f} (API-equivalent)")
+    print(f"Governance: {gov['approvals']} approvals, {gov['approvals_rejected']} refused, {gov['approvals_bypassed']} "
+          f"bypassed; {gov['policy_violations']} policy violations; {gov['external_changes']} developer commits; "
+          f"{gov['upstream_changes']} upstream changes; {gov['stops']} stops")
+    if m["stages"]:
+        print(f"\n{'STAGE':<20} {'EXEC':>4} {'PASS':>4} {'FAIL':>4} {'1ST':>4} {'TRIES':>5} {'AGENT':>7} {'WAIT':>7} {'EST $':>7}")
+        for nid, st in m["stages"].items():
+            print(f"{nid:<20} {st['executions']:>4} {st['passed']:>4} {st['failed'] + st['blocked']:>4} "
+                  f"{st['first_pass']:>4} {st['attempts']:>5} {_seconds(st['agent_seconds']):>7} "
+                  f"{_seconds(st['approval_wait_seconds'] + st['human_work_seconds']):>7} {st['cost_usd_est']:>7.2f}")
+
+
+def print_metrics_all(m: dict):
+    out = m["outcomes"]
+    print(f"{m['runs']} runs ({m['runs_completed']} completed), {m['executions']} stage executions: "
+          f"{out['passed']} passed, {out['failed']} failed, {out['blocked']} blocked, {out['interrupted']} interrupted")
+    print(f"  success rate {_pct(m['success_rate'])}   first-pass rate {_pct(m['first_pass_rate'])}   "
+          f"retry rate {_pct(m['retry_rate'])}   rollback rate {_pct(m['rollback_rate'])}")
+    print(f"  incidents {m['incidents']}   MTTR {_seconds(m['mttr_seconds'])}   "
+          f"mean end to end {_seconds(m['mean_end_to_end_seconds'])}   est. ${m['cost_usd_est']:.2f}")
+    print(f"\n{'RUN':<28} {'EXEC':>5} {'SUCCESS':>8} {'END TO END':>11}")
+    for rid, r in m["per_run"].items():
+        print(f"{rid:<28} {r['executions']:>5} {_pct(r['success_rate']):>8} {_seconds(r['end_to_end_seconds']):>11}")
+
+
+def print_audit_check(store: StateStore, run_id: str, repo: RunRepo) -> bool:
+    result = store.verify_audit(run_id, repo.audit_anchors())
+    ok = not result["problems"]
+    verdict = "TAMPERING DETECTED" if not ok else "OK" if result["chained"] else "UNPROTECTED (no chained events)"
+    print(f"{run_id}: {verdict}: {result['chained']} chained events, "
+          f"{result['anchors_checked']} anchors in git checked"
+          + (f", {result['unchained_before_chain']} earlier events from before the chain (not protected)"
+             if result["unchained_before_chain"] else ""))
+    if result["head"]:
+        print(f"  head {result['head']}")
+    for problem in result["problems"]:
+        print(f"  - {problem}")
+    return ok
 
 
 def resume(

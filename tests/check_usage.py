@@ -96,7 +96,7 @@ check("U3 the pause was cleared by the orchestrator first",
 state = asyncio.run(eng.run("r"))
 check("U4 after the reset the run completes", state == "COMPLETED", state)
 m = store.compute_metrics("r")
-check("U4 metrics: pauses and estimated spend", m["usage_limit_pauses"] == 2 and m["agent_cost_usd_est"] == 1.0, m)
+check("U4 metrics: pauses and estimated spend", m["agents"]["usage_limit_pauses"] == 2 and m["agents"]["cost_usd_est"] == 1.0, m)
 
 store.set_halted("r", True, "wrong request (by ana)")
 check("U5 a person's stop is not cleared by running", asyncio.run(eng.run("r")) == "HALTED"
