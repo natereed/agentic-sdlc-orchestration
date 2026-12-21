@@ -20,12 +20,13 @@ from orchestrator.engine import (
     OrchestrationEngine,
     StageSpec,
     UncommittedChanges,
+    ApprovalRefused,
     UpstreamArtifact,
     UsageLimitReached,
 )
 from orchestrator.forge import APPROVED, CHANGES_REQUESTED, COMMENTED, LocalForge, make_forge
 from orchestrator.gitrepo import RunRepo
-from orchestrator.loader import load_limits, load_review_config, load_workflow_from_yaml
+from orchestrator.loader import load_limits, load_people, load_review_config, load_workflow_from_yaml
 from orchestrator.state import StateStore
 
 WORKSPACE_DIR = Path(".orchestrator/workspace")
@@ -368,9 +369,25 @@ def build_engine(store: StateStore, workflow_path: str, run_id: str, live: bool)
     engine = OrchestrationEngine(
         store, stages, executor, policy_guard, workspace_dir=run_dir,
         forge=forge, max_review_rounds=review["max_rounds"], blocked_issues=review["blocked_issues"],
-        max_run_cost_usd=limits["max_cost_usd"],
+        max_run_cost_usd=limits["max_cost_usd"], people=load_people(workflow_path),
     )
     return engine, stages
+
+
+def whoami() -> Optional[str]:
+    """The local identity: git's user.email. Self-asserted, like --approver; GitHub logins are verified."""
+    try:
+        out = subprocess.run(["git", "config", "user.email"], capture_output=True, text=True)
+    except OSError:
+        return None
+    return out.stdout.strip() or None
+
+
+def identity(given: Optional[str], flag: str) -> str:
+    who = given or whoami()
+    if not who:
+        sys.exit(f"Who are you? Pass {flag}, or set git config user.email.")
+    return who
 
 
 def local_forge(store: StateStore, workflow_path: str, run_id: str) -> LocalForge:
@@ -404,7 +421,10 @@ def print_pr(forge: LocalForge, number: int, diff: bool):
     print(forge.diff(number, stat=not diff))
 
 
-def print_status(store: StateStore, run_id: str, stages: List[StageSpec], max_cost_usd: Optional[float] = None):
+def print_status(
+    store: StateStore, run_id: str, stages: List[StageSpec], max_cost_usd: Optional[float] = None,
+    engine: Optional[OrchestrationEngine] = None,
+):
     halted = store.halt_reason(run_id)
     if halted and halted.startswith("paused"):
         print(f"\nPAUSED: {halted[len('paused: '):]}. It retries on the next cli.py run.")
@@ -430,6 +450,8 @@ def print_status(store: StateStore, run_id: str, stages: List[StageSpec], max_co
         pr = store.get_stage_pr(run_id, stage.node_id) if stage.review == "pr" else None
         if pr and pr.state == "OPEN" and rec.status.value == "AWAITING_APPROVAL":
             print(f"  └─ PR #{pr.number} awaiting review: {pr.url}")
+        if engine and stage.approval and rec.status.value == "AWAITING_APPROVAL":
+            print(f"  └─ approval: {engine.approval_needs(run_id, stage.node_id)}")
         task = store.get_task(run_id, stage.node_id)
         if task and task.state == "OPEN" and task.kind == "assignment" and rec.status.value == "AWAITING_HUMAN":
             who = ", ".join(stage.assignees) or "unassigned"
@@ -554,24 +576,24 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
         print(f"\n=== {title} ===")
         status = await engine.run(run_id)
         print(f"Workflow State: {status}")
-        print_status(store, run_id, stages)
+        print_status(store, run_id, stages, engine=engine)
 
     def open_pr(node: str) -> int:
         return store.get_stage_pr(run_id, node).number
 
     print("=== STEP 1: Initial Run (Executes Requirements -> Self-Heals Architecture -> Pauses at HITL) ===")
-    status = await engine.run(run_id)
+    status = await engine.run(run_id, requested_by="pat@example.com")
     print(f"Workflow State: {status}")
-    print_status(store, run_id, stages)
+    print_status(store, run_id, stages, engine=engine)
 
-    engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
+    engine.approve_node(run_id, "architecture", approver="ana@example.com")
     await step("STEP 2: Architecture Approved -> Implementation Opens a Pull Request")
     print()
     print_prs(forge)
 
     number = open_pr("implementation")
     forge.submit_review(
-        number, "staff-engineer@company.com", CHANGES_REQUESTED,
+        number, "ben@example.com", CHANGES_REQUESTED,
         "dedupe.first_time() checks and adds without a lock: two concurrent deliveries of the "
         "same event can both be processed. Make it atomic.",
     )
@@ -579,9 +601,9 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     print()
     print_pr(forge, number, diff=False)
 
-    forge.submit_review(number, "staff-engineer@company.com", APPROVED, "Thanks, LGTM.")
+    forge.submit_review(number, "ben@example.com", APPROVED, "Thanks, LGTM.")
     await step(f"STEP 4: PR #{number} Approved -> Merged; Testing Opens Its PR, Docs Run in Parallel")
-    forge.submit_review(open_pr("testing"), "qa-lead@company.com", APPROVED, "Tests look right.")
+    forge.submit_review(open_pr("testing"), "chen@example.com", APPROVED, "Tests look right.")
     await step("STEP 5: Testing PR Approved -> Merged; Release Readiness Waits for Sign-Off")
 
     print("\n=== STEP 6: A Developer Merges a Requirements Change (PR #42) ===")
@@ -597,12 +619,18 @@ async def run_demo(workflow_path: str = DEFAULT_WORKFLOW):
     print("Committed 'requirements.md' as dev@company.com. Re-invoking orchestrator...")
     status = await engine.run(run_id)
     print(f"Workflow State after Drift Re-Planning: {status}")
-    print_status(store, run_id, stages)
+    print_status(store, run_id, stages, engine=engine)
 
-    engine.approve_node(run_id, "architecture", approver="staff-engineer@company.com")
+    engine.approve_node(run_id, "architecture", approver="ana@example.com")
     await step("STEP 7: Re-Approve Architecture -> Unchanged Code Needs No New PR")
-    engine.approve_node(run_id, "release_readiness", approver="release-manager@company.com")
-    await step("STEP 8: Release Approved")
+    print("\n=== STEP 8: Release Sign-Off Needs Two Release Managers, Neither Involved Upstream ===")
+    try:
+        engine.approve_node(run_id, "release_readiness", approver="ben@example.com")
+    except ApprovalRefused as err:
+        print(f"Refused: {err}")
+    print(f"dana: {engine.approve_node(run_id, 'release_readiness', approver='dana@example.com')}")
+    engine.approve_node(run_id, "release_readiness", approver="eli@example.com")
+    await step("STEP 8b: Second Release Manager Approves -> Release Approved")
 
     print("\n=== STEP 9: Who Changed What (Lineage With Commits, Authors and Approvers) ===")
     print_history(store, run_id)
@@ -719,7 +747,7 @@ async def run_people_demo(workflow_path: str = "workflows/sdlc-threat-model.yaml
         print(f"\n=== {title} ===")
         status = await engine.run(run_id)
         print(f"Workflow State: {status}")
-        print_status(store, run_id, stages)
+        print_status(store, run_id, stages, engine=engine)
 
     def engineer_commits(text: str, message: str):
         (checkout / "threat-model.md").write_text(text, encoding="utf-8")
@@ -786,11 +814,13 @@ def main():
     req.add_argument("--request", help="What to build. Required on a run's first start; "
                                        "giving a new one later re-runs every stage.")
     req.add_argument("--request-file", help="Read the request from this file")
+    p_run.add_argument("--requested-by", help="Who wrote the request (default: git config user.email); "
+                       "recorded for separation of duties")
     p_app = sub.add_parser("approve", help="Approve a node paused at an HITL gate")
     p_app.add_argument("--workflow", default=DEFAULT_WORKFLOW)
     p_app.add_argument("--run-id", default="run-001")
     p_app.add_argument("--node", required=True)
-    p_app.add_argument("--approver", default="human-reviewer")
+    p_app.add_argument("--approver", help="Who is approving (default: git config user.email)")
     p_app.add_argument("--live", action="store_true", help="Resume with real claude CLI instead of simulator")
     p_rerun = sub.add_parser("rerun", help="Re-run a stage and everything after it, then continue the run")
     p_rerun.add_argument("--workflow", default=DEFAULT_WORKFLOW)
@@ -817,7 +847,7 @@ def main():
             decision.add_argument("--request-changes", action="store_true")
             decision.add_argument("--comment", action="store_true")
             sp.add_argument("--body", default="", help="Your review. With --request-changes, the agent's feedback")
-            sp.add_argument("--reviewer", default="human-reviewer")
+            sp.add_argument("--reviewer", help="Who is reviewing (default: git config user.email)")
             sp.add_argument("--live", action="store_true", help="Continue with real claude CLI instead of simulator")
         if name == "close":
             sp.add_argument("--by", default="human-reviewer")
@@ -884,9 +914,8 @@ def main():
             stop_file.touch()
             print("SAFE_STOP activated. Every run halts: running agent calls are cancelled within seconds.")
     elif args.cmd == "status":
-        stages, _, _ = load_workflow_from_yaml(args.workflow, WORKSPACE_DIR / args.run_id)
-        limits = load_limits(yaml.safe_load(Path(args.workflow).read_text(encoding="utf-8")))
-        print_status(store, args.run_id, stages, limits["max_cost_usd"])
+        engine, stages = build_engine(store, args.workflow, args.run_id, live=False)
+        print_status(store, args.run_id, stages, engine.max_run_cost_usd, engine)
     elif args.cmd == "pr":
         forge = local_forge(store, args.workflow, args.run_id)
         if args.pr_cmd == "list":
@@ -900,11 +929,14 @@ def main():
             print(f"Closed PR #{args.pr}. Its stage fails on the next run.")
             return
         state = APPROVED if args.approve else CHANGES_REQUESTED if args.request_changes else COMMENTED
-        head = forge.submit_review(args.pr, args.reviewer, state, args.body)
-        print(f"Recorded {state} on PR #{args.pr} at {head[:10]} by {args.reviewer}.")
+        reviewer = identity(args.reviewer, "--reviewer")
+        engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
+        if state == APPROVED:
+            refuse_pr_approval(engine, store, args.run_id, forge.get(args.pr)["branch"], args.pr, reviewer)
+        head = forge.submit_review(args.pr, reviewer, state, args.body)
+        print(f"Recorded {state} on PR #{args.pr} at {head[:10]} by {reviewer}.")
         if state == COMMENTED:
             return
-        engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
         resume(engine, store, args.run_id, stages)
     elif args.cmd == "task":
         if args.task_cmd == "list":
@@ -937,27 +969,48 @@ def main():
             elif not (run_dir / REQUEST_FILENAME).exists():
                 parser.error(f"run '{args.run_id}' has no request yet: pass --request or --request-file")
         if args.cmd == "approve":
+            approver = identity(args.approver, "--approver")
             spec = engine.stages.get(args.node)
             pr = store.get_stage_pr(args.run_id, args.node) if spec and spec.review == "pr" else None
             if pr and pr.state == "OPEN" and isinstance(engine.forge, LocalForge):
                 # On the local forge, approving the stage means approving its PR.
-                engine.forge.submit_review(pr.number, args.approver, APPROVED, "Approved via cli.py approve")
-                print(f"Approved PR #{pr.number} ('{args.node}') for {args.run_id}.")
+                refuse_pr_approval(engine, store, args.run_id, pr.branch, pr.number, approver)
+                engine.forge.submit_review(pr.number, approver, APPROVED, "Approved via cli.py approve")
+                print(f"Approved PR #{pr.number} ('{args.node}') for {args.run_id} as {approver}.")
             else:
                 try:
-                    engine.approve_node(args.run_id, args.node, args.approver)
-                except RuntimeError as err:
+                    waiting = engine.approve_node(args.run_id, args.node, approver)
+                except RuntimeError as err:  # includes ApprovalRefused
                     sys.exit(str(err))
-                print(f"Approved '{args.node}' for {args.run_id}.")
+                print(f"Approved '{args.node}' for {args.run_id} as {approver}."
+                      + (f" Still waiting: {waiting}." if waiting else ""))
         elif args.cmd == "rerun":
             engine.invalidate(args.run_id, args.node)
             print(f"Marked '{args.node}' and everything after it for re-run in {args.run_id}.")
-        resume(engine, store, args.run_id, stages)
+        requested_by = identity(args.requested_by, "--requested-by") if getattr(args, "requested_by", None) or (
+            args.cmd == "run" and request) else None
+        resume(engine, store, args.run_id, stages, requested_by)
 
 
-def resume(engine: OrchestrationEngine, store: StateStore, run_id: str, stages: List[StageSpec]):
+def refuse_pr_approval(engine: OrchestrationEngine, store: StateStore, run_id: str, branch: str, number: int, who: str):
+    """Refuses up front an approval the stage's rules would ignore."""
+    spec = next((s for s in engine.stages.values() if (pr := store.get_stage_pr(run_id, s.node_id))
+                 and pr.number == number), None)
+    if spec and spec.approval:
+        refusal = engine.approval_refusal(run_id, spec, who, engine.repo.rev(branch))
+        if refusal:
+            store.emit_event(run_id, "APPROVAL_REJECTED", spec.node_id, metadata={
+                "approver": who, "reason": refusal, "commit": engine.repo.rev(branch), "pr": number, "via": "cli",
+            })
+            sys.exit(f"{who} can't approve PR #{number} ('{spec.node_id}'): {refusal}")
+
+
+def resume(
+    engine: OrchestrationEngine, store: StateStore, run_id: str, stages: List[StageSpec],
+    requested_by: Optional[str] = None,
+):
     try:
-        result = asyncio.run(engine.run(run_id))
+        result = asyncio.run(engine.run(run_id, requested_by=requested_by))
     except UncommittedChanges as err:
         explain_uncommitted(err)
         print_status(store, run_id, stages)
@@ -969,7 +1022,7 @@ def resume(engine: OrchestrationEngine, store: StateStore, run_id: str, stages: 
     if result == "BUDGET_EXCEEDED":
         print(f"The run's agent budget (${engine.max_run_cost_usd:.2f}) is used up. Raise "
               f"workflow.limits.max_cost_usd in the workflow, then run again.")
-    print_status(store, run_id, stages, engine.max_run_cost_usd)
+    print_status(store, run_id, stages, engine.max_run_cost_usd, engine)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Set
 from .forge import APPROVED, CHANGES_REQUESTED, CLOSED, MERGED, Forge, MergeBlocked, MergeConflict, PRStatus, Review
+from .governance import ApprovalPolicy, People
 from .gitrepo import ORCHESTRATOR_EMAIL, ORCHESTRATOR_NAME, Commit, GitError, RunRepo
 from .state import NodeRecord, NodeStatus, StagePR, StageTask, StateStore, hash_content
 from .workspace import (
@@ -79,6 +80,8 @@ class StageSpec:
     # Set by the engine on the copy passed to the executor: the most this call
     # may spend, from what's left of the stage's and the run's budgets.
     call_budget_usd: Optional[float] = None
+    # Who may approve the stage's gate (roles, how many people, separation of duties).
+    approval: Optional[ApprovalPolicy] = None
 
     @property
     def artifact_ref(self) -> str:
@@ -117,6 +120,10 @@ class UsageLimitReached(Exception):
         super().__init__(message)
         self.resets = resets
         self.cost_usd = cost_usd
+
+
+class ApprovalRefused(RuntimeError):
+    """The approver lacks the gate's role, or is disqualified by separation of duties."""
 
 
 class UncommittedChanges(RuntimeError):
@@ -164,6 +171,7 @@ class OrchestrationEngine:
         clock: Callable[[], float] = time.time,
         max_run_cost_usd: Optional[float] = None,
         poll_interval: float = 1.0,
+        people: Optional[People] = None,
     ):
         self.store = store
         self.stages: Dict[str, StageSpec] = {s.node_id: s for s in stages}
@@ -184,7 +192,12 @@ class OrchestrationEngine:
         self.max_run_cost_usd = max_run_cost_usd
         # How often a waiting agent call checks for a stop request and its timeout.
         self.poll_interval = poll_interval
+        # Who's who, for approval roles and separation of duties.
+        self.people = people or People()
         self._validate_dag()
+        gated = [s.node_id for s in stages if s.approval]
+        if gated and not self.people.people:
+            raise ValueError(f"Stages {gated} have approval rules, which need the workflow's people")
         reviewed = [s.node_id for s in stages if s.review == "pr"]
         if reviewed and forge is None:
             raise ValueError(f"Stages {reviewed} use review: pr, which needs a forge")
@@ -299,11 +312,11 @@ class OrchestrationEngine:
             author=commit.author,
         )
 
-    def _commit_request(self, run_id: str):
+    def _commit_request(self, run_id: str, requested_by: Optional[str] = None):
         """The CLI writes request.md; commit it so the request's history is in the repo too."""
         if self.repo.dirty([REQUEST_FILENAME]):
             sha = self.repo.commit([REQUEST_FILENAME], "Update the run's request", run_id, REQUEST_ID)
-            self.store.emit_event(run_id, "REQUEST_COMMITTED", metadata={"commit": sha})
+            self.store.emit_event(run_id, "REQUEST_COMMITTED", metadata={"commit": sha, "by": requested_by})
             self._publish_base()
 
     def _publish_base(self):
@@ -375,7 +388,11 @@ class OrchestrationEngine:
                         self.store.emit_event(run_id, "NODE_MARKED_STALE", nid)
                         queue.append(nid)
 
-    def approve_node(self, run_id: str, node_id: str, approver: str):
+    def approve_node(self, run_id: str, node_id: str, approver: str, via: str = "cli") -> Optional[str]:
+        """Records an approval. Returns None once the gate passes, or what it still needs.
+
+        Raises ApprovalRefused if the stage's approval rules don't allow this approver.
+        """
         spec = self.stages.get(node_id)
         if spec is not None and spec.executor == "human" and not self._open_pr(run_id, spec):
             task = self.store.get_task(run_id, node_id)
@@ -390,15 +407,37 @@ class OrchestrationEngine:
         rec = self.store.get_node(run_id, node_id)
         if rec.status != NodeStatus.AWAITING_APPROVAL:
             raise RuntimeError(f"Node '{node_id}' is in state {rec.status}, not AWAITING_APPROVAL")
+        approvers = [approver]
+        if spec is not None and spec.approval:
+            refusal = self.approval_refusal(run_id, spec, approver, rec.checkpoint_ref)
+            if refusal:
+                self.store.emit_event(run_id, "APPROVAL_REJECTED", node_id, metadata={
+                    "approver": approver, "reason": refusal, "commit": rec.checkpoint_ref, "via": via,
+                })
+                raise ApprovalRefused(f"{approver} can't approve '{node_id}': {refusal}")
+            person = self.people.resolve(approver).id
+            self.store.add_approval(run_id, node_id, rec.checkpoint_ref, approver, person, via)
+            approvers = sorted({a["person"] for a in self.store.approvals(run_id, node_id, rec.checkpoint_ref)})
+            if len(approvers) < spec.approval.min_approvers:
+                waiting = (f"{len(approvers)} of {spec.approval.min_approvers} approvals "
+                           f"({', '.join(approvers)}); needs {spec.approval.describe()}")
+                self.store.emit_event(run_id, "HITL_APPROVAL_RECORDED", node_id, metadata={
+                    "approver": person, "approvers": approvers, "needed": spec.approval.min_approvers,
+                    "commit": rec.checkpoint_ref, "via": via,
+                })
+                return waiting
         rec.status = NodeStatus.COMPLETED
         if spec is not None:
             self._accept(spec, rec)
         self.store.upsert_node(rec)
+        if rec.checkpoint_ref:
+            self.store.set_lineage_approval(run_id, node_id, rec.checkpoint_ref, ", ".join(approvers))
         # Name the exact version approved: a developer may have committed to it since.
         self.store.emit_event(
             run_id, "HITL_APPROVED", node_id,
-            metadata={"approver": approver, "commit": rec.checkpoint_ref},
+            metadata={"approver": ", ".join(approvers), "approvers": approvers, "commit": rec.checkpoint_ref, "via": via},
         )
+        return None
 
     def _mark_interrupted(self, run_id: str, rec: NodeRecord, message: str, reason: str):
         rec.status = NodeStatus.STALE
@@ -421,19 +460,26 @@ class OrchestrationEngine:
                     reason="left_running",
                 )
 
-    async def run(self, run_id: str, artifacts: Optional[Dict[str, str]] = None) -> str:
+    async def run(
+        self, run_id: str, artifacts: Optional[Dict[str, str]] = None, requested_by: Optional[str] = None
+    ) -> str:
         """Runs every stage that's ready until the workflow completes or can't go on.
 
         artifacts defaults to the workspace's contents and is updated in place as
         stages finish. Raises UncommittedChanges if an artifact has uncommitted edits.
+        requested_by names whoever wrote a new or changed request.md (for separation of duties).
         """
         if artifacts is None:
             artifacts = self.load_artifacts()
         self.store.create_run(run_id, list(self.stages.keys()))
+        fresh = not (self.workspace_dir / ".git").exists()
         self.repo.ensure(run_id)
+        if fresh and (self.workspace_dir / REQUEST_FILENAME).exists():
+            # The request was adopted by the workspace's first commit: record who wrote it.
+            self.store.emit_event(run_id, "REQUEST_COMMITTED", metadata={"commit": self.repo.head(), "by": requested_by})
         if self.forge:  # pull before committing, so local work lands on top of the forge's
             self.forge.sync_base(self.repo.current_branch())
-        self._commit_request(run_id)
+        self._commit_request(run_id, requested_by)
         self._publish_base()
         self._recover_interrupted(run_id)
         self._clear_usage_pause(run_id)
@@ -1434,7 +1480,10 @@ class OrchestrationEngine:
                 # Only a delivery whose checks passed, and only the exact commit checked.
                 task = self.store.get_task(run_id, nid)
                 mergeable = (NodeStatus.AWAITING_APPROVAL,) if task and task.checked_head == status.head_sha else ()
-            if rec.status not in mergeable or not self._approvers(status):
+            if rec.status not in mergeable:
+                continue
+            approved = self._qualified_approvers(run_id, spec, pr, status)
+            if len(approved) < (spec.approval.min_approvers if spec.approval else 1):
                 continue
             try:
                 self.forge.merge(
@@ -1458,23 +1507,46 @@ class OrchestrationEngine:
                 self.store.upsert_node(rec)
                 self.store.emit_event(run_id, "PR_MERGE_CONFLICT", nid, metadata={"number": pr.number, "error": str(err)})
                 continue
-            self._complete_merge(run_id, spec, rec, pr, self.forge.status(pr.number))
+            self._complete_merge(run_id, spec, rec, pr, self.forge.status(pr.number), approved)
             merged_any = True
         return merged_any
 
-    def _complete_merge(self, run_id: str, spec: StageSpec, rec: NodeRecord, pr: StagePR, status: PRStatus):
+    def _complete_merge(
+        self, run_id: str, spec: StageSpec, rec: NodeRecord, pr: StagePR, status: PRStatus,
+        approved: Optional[List[str]] = None,
+    ):
+        """Accepts a merged PR. approved: the qualified approvers, when the orchestrator merged it."""
         nid = spec.node_id
+        bypassed = None
+        if spec.approval:
+            if approved is None:  # merged by a person on the forge
+                approved = self._qualified_approvers(run_id, spec, pr, status)
+            if len(approved) < spec.approval.min_approvers:
+                # The merge can't be undone from here; record that the rules were bypassed.
+                bypassed = (
+                    f"PR #{pr.number} was merged on the forge by {status.closed_by or 'someone'} without "
+                    f"the approvals its rules need ({spec.approval.describe()}; qualified: "
+                    f"{', '.join(approved) or 'none'})"
+                )
+                self.store.emit_event(run_id, "APPROVAL_BYPASSED", nid, metadata={
+                    "number": pr.number, "merged_by": status.closed_by, "approvers": approved,
+                    "needed": spec.approval.min_approvers,
+                })
+            for person in approved:
+                self.store.add_approval(run_id, nid, status.head_sha, person, person, "pr")
         self.forge.sync_base(self.repo.current_branch())
         # Reviewers' commits on the branch are now on the base branch: credit them.
         for commit in self.repo.external_commits(rec.checkpoint_ref, [spec.artifact_ref]):
             self._record_external_change(run_id, spec, commit)
-        approvers = self._approvers(status) or ([status.closed_by] if status.closed_by else [])
+        if approved is None:
+            approved = self._approvers(status)
+        approvers = approved or ([status.closed_by] if status.closed_by else [])
         approved_by = ", ".join(approvers) or "unknown"
 
         rec.status = NodeStatus.COMPLETED
         rec.checkpoint_ref = status.merge_sha or self.repo.head()
         rec.output_hash = hash_content(self.load_artifacts().get(nid, ""))
-        rec.last_error = None
+        rec.last_error = f"Approval bypassed: {bypassed}" if bypassed else None
         self._accept(spec, rec)
         self.store.upsert_node(rec)
         pr.state = MERGED
@@ -1495,6 +1567,117 @@ class OrchestrationEngine:
                 run_id, task, f"Delivered in PR #{pr.number}, merged as `{rec.checkpoint_ref[:10]}` "
                 f"(approved by {approved_by}). The run continues.", "TASK_COMPLETED",
             )
+
+    # -- approvals: roles and separation of duties ----------------------------------
+
+    def approval_refusal(self, run_id: str, spec: StageSpec, identity: str, ref: Optional[str]) -> Optional[str]:
+        """Why identity may not approve version ref of the stage, or None if they may.
+
+        Fails closed: an approver who isn't listed, or a conflict that can't be
+        checked (e.g. who wrote the request isn't recorded), refuses the approval.
+        """
+        policy = spec.approval
+        if policy is None:
+            return None
+        person = self.people.resolve(identity)
+        if person is None:
+            return "not listed in workflow.people, so their roles and conflicts can't be checked"
+        if policy.roles and not person.roles & set(policy.roles):
+            held = ", ".join(sorted(person.roles)) or "none"
+            return f"needs role {' or '.join(policy.roles)} (has: {held})"
+        conflicts, unverifiable = self._conflicts(run_id, spec, ref)
+        if person.id in conflicts:
+            return f"separation of duties: {person.id} {conflicts[person.id]}"
+        return unverifiable
+
+    def _conflicts(self, run_id: str, spec: StageSpec, ref: Optional[str]) -> tuple[Dict[str, str], Optional[str]]:
+        """People disqualified by the stage's separate_from, and why; plus any party that can't be checked."""
+        conflicts: Dict[str, str] = {}
+        unverifiable: Optional[str] = None
+
+        def add(identity: Optional[str], why: str):
+            if identity:
+                conflicts.setdefault(self.people.key(identity), why)
+
+        def authors(stage: StageSpec, head: str, label: str):
+            nonlocal unverifiable
+            try:
+                for c in self.repo.external_commits(None, [stage.artifact_ref], head=head):
+                    add(c.author_email, f"committed {c.sha[:10]} to {label}")
+            except GitError as err:
+                unverifiable = unverifiable or f"can't check who committed to {label}: {err}"
+
+        for party in spec.approval.separate_from:
+            if party == "author":
+                authors(spec, ref or "HEAD", f"'{spec.node_id}'")
+            elif party == "requester":
+                # Every version of request.md: the orchestrator commits what the CLI saved
+                # (and records who for); anyone else's commit is its own author's.
+                saved_by = {m.get("commit"): m.get("by") for m in self.store.events_of(run_id, "REQUEST_COMMITTED")}
+                for commit, stage in self.repo.log("HEAD", [REQUEST_FILENAME]):
+                    if commit.author_email != ORCHESTRATOR_EMAIL:
+                        add(commit.author_email, f"changed the run's request ({commit.sha[:10]})")
+                    elif saved_by.get(commit.sha):
+                        add(saved_by[commit.sha], "wrote or changed the run's request")
+                    else:
+                        unverifiable = unverifiable or (
+                            f"who wrote request.md as of {commit.sha[:10]} isn't recorded, so the requester can't "
+                            f"be ruled out; save the request again with cli.py run --request ... --requested-by"
+                        )
+            else:
+                other = self.stages[party]
+                authors(other, "HEAD", f"'{party}'")
+                for row in self.store.approvals(run_id, party):
+                    add(row["person"], f"approved '{party}'")
+                for meta in self.store.events_of(run_id, "HITL_APPROVED", party):
+                    for name in meta.get("approvers") or str(meta.get("approver", "")).split(", "):
+                        add(name, f"approved '{party}'")
+        return conflicts, unverifiable
+
+    def _qualified_approvers(self, run_id: str, spec: StageSpec, pr: StagePR, status: PRStatus) -> List[str]:
+        """PR approvals of the current head that the stage's rules accept (people's ids).
+
+        A refused approval is recorded once as APPROVAL_REJECTED.
+        """
+        approvers = self._approvers(status)
+        if not spec.approval:
+            return approvers
+        if status.head_sha and not self.repo.has_commit(status.head_sha):
+            self.forge.fetch_branch(pr.branch)  # to see who committed to it
+        seen = {(m.get("approver"), m.get("commit")) for m in self.store.events_of(run_id, "APPROVAL_REJECTED", spec.node_id)}
+        qualified = set()
+        for reviewer in approvers:
+            refusal = self.approval_refusal(run_id, spec, reviewer, status.head_sha)
+            if refusal is None:
+                qualified.add(self.people.resolve(reviewer).id)
+            elif (reviewer, status.head_sha) not in seen:
+                self.store.emit_event(run_id, "APPROVAL_REJECTED", spec.node_id, metadata={
+                    "approver": reviewer, "reason": refusal, "commit": status.head_sha, "pr": pr.number, "via": "pr",
+                })
+        return sorted(qualified)
+
+    def approval_needs(self, run_id: str, node_id: str) -> Optional[str]:
+        """For status: what a stage waiting at its gate still needs, if it has approval rules."""
+        spec = self.stages[node_id]
+        if not spec.approval:
+            return None
+        rec = self.store.get_node(run_id, node_id)
+        ref = rec.checkpoint_ref
+        if spec.review == "pr":
+            pr = self._open_pr(run_id, spec)
+            status = self.forge.status(pr.number) if pr else None
+            have = self._qualified_approvers(run_id, spec, pr, status) if pr else []
+            ref = status.head_sha if status and status.head_sha else ref  # the version under review
+        else:
+            have = sorted({a["person"] for a in self.store.approvals(run_id, node_id, rec.checkpoint_ref)})
+        conflicts, _ = self._conflicts(run_id, spec, ref)
+        line = f"{len(have)} of {spec.approval.min_approvers} approvals"
+        if have:
+            line += f" ({', '.join(have)})"
+        line += f"; needs {spec.approval.describe()}"
+        if conflicts:
+            line += "; excluded: " + ", ".join(sorted(conflicts))
+        return line
 
     # -- people: assigned stages (executor: human) and blocked-stage issues ---------
 

@@ -11,6 +11,7 @@ What it provides:
 - **Every change has an author.** Each run's workspace is a git repository. Accepted stage output is committed by the orchestrator; a developer's commit to an artifact (a merged PR, a hand fix) is recorded with its author and re-runs whatever depends on it. Promotion never overwrites a change made while a stage ran. See [the design note](docs/design/developer-prs.md).
 - **Code review through pull requests.** Stages marked `review: pr` don't commit to the run's branch: their output goes on a branch and a PR. Approval merges it; "changes requested" sends the review back to the agent, which pushes a revision. PRs live on a built-in local forge or on GitHub.
 - **People as executors.** A stage marked `executor: human` is assigned to a person through an issue, with a brief, a branch and a due date. Each push is checked with the stage's exit gate; once it passes, the work is reviewed and merged as a PR. A blocked agent opens an issue asking for help, which closes itself once a fix gets the stage past the block.
+- **Approval roles and separation of duties.** A gate can require a role, a number of distinct approvers, and approvers who weren't involved: not whoever wrote the request, committed to the work, or built or approved a stage it depends on. Refused, recorded and bypassed approvals are all in the audit log.
 - **Human approval gates, lineage and an audit log**, all in SQLite.
 
 ---
@@ -51,8 +52,10 @@ uv run python cli.py demo-people
 uv run python cli.py run --live --run-id my-run \
   --request "Build an idempotent webhook ingestion API in Python 3 ..."
 uv run python cli.py status  --run-id my-run
-uv run python cli.py approve --live --run-id my-run --node architecture --approver you@example.com
+uv run python cli.py approve --live --run-id my-run --node architecture --approver ana
 ```
+
+`sdlc.yaml` lists example people (`workflow.people`) and only lets them approve its gates (#16). Add yourself there with the roles you need, or pass `--approver` as one of them.
 
 Without `--live`, stages are executed by `SimulatedClaudeExecutor`, which returns canned output for the stage IDs in `sdlc.yaml`.
 
@@ -359,7 +362,7 @@ Every agent call is recorded as `AGENT_CALL`, with its duration, outcome (`ok`, 
 
 **Trigger:** a stage with `requires_hitl: true` passes its gates.
 
-**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues. If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again. `HITL_APPROVED` records the commit SHA approved. For stages reviewed as pull requests, see #14; for stages done by a person, #15.
+**Engine:** the stage becomes `AWAITING_APPROVAL`. Its output *is* promoted, so the reviewer reads the actual file. `run` returns `AWAITING_APPROVAL` once nothing else can run. `cli.py approve` records `HITL_APPROVED` with the approver and continues; if the stage has `approval` rules, they decide who may approve and how many must (#16). If an upstream output changes before approval, the stage becomes `STALE` and has to be produced and approved again. `HITL_APPROVED` records the commit SHA approved. For stages reviewed as pull requests, see #14; for stages done by a person, #15.
 
 ### 12. A developer changes an artifact
 
@@ -395,7 +398,7 @@ uv run python cli.py history --run-id <run-id> --node implementation
 | Pushes commits to the PR branch | The next revision starts from them. When the PR merges, each is recorded as `EXTERNAL_CHANGE` under its author |
 | Requests changes more than `max_rounds` times | `FAILED` (`PR_REVIEW_ROUNDS_EXHAUSTED`). The PR stays open: push a fix and approve, and it still merges |
 | Closes the PR | `FAILED` (`PR_CLOSED`); `rerun --node` opens a fresh PR |
-| Merges it on the forge themselves | Same as approval; the merger is recorded as approver |
+| Merges it on the forge themselves | Same as approval; the merger is recorded as approver. If the stage has `approval` rules that the PR's approvals don't meet, the merge stands (it can't be undone from here), but it's recorded as `APPROVAL_BYPASSED` and shown in `status` |
 
 - **The PR can't merge** (the base branch changed the same files): the PR is closed as superseded (`PR_MERGE_CONFLICT`), and the stage re-runs from the current base into a new PR.
 - **The forge refuses the merge for another reason** (a required check is pending, branch protection, GitHub's transient "Base branch was modified"): the PR stays open, `PR_MERGE_BLOCKED` is recorded, and the merge is retried on later rounds.
@@ -447,6 +450,47 @@ On the local forge, `task checkout` adds a git worktree of the branch: commits t
 
 **(GitHub)** The same flow ran against a private GitHub repository: the assignment issue (assigned, escalated after a 1-minute deadline), a failing then passing `orchestrator/exit-gate` status, the PR merged by a person and the issue closed, then a blocked-testing issue that closed itself after a push to the base branch.
 
+### 16. Who may approve: roles and separation of duties
+
+**Trigger:** someone approves a stage whose YAML has `approval:` (with `cli.py approve`, or by approving its PR).
+
+```yaml
+workflow:
+  people:
+    ana:  {roles: [architect], emails: [ana@example.com], github: ana-gh}
+    ben:  {roles: [engineer, release-manager], emails: [ben@example.com]}
+stages:
+  - id: release_readiness
+    approval:
+      roles: [release-manager]        # each approver holds one of these
+      min_approvers: 2                # distinct people
+      separate_from: [author, requester, implementation, testing]
+```
+
+**Engine:** an approver is matched to a person by id, any of their emails, or their GitHub login, so `ana`, `Ana <ana@example.com>` and `ana-gh` are the same person. Then, failing closed:
+
+1. **Not listed:** refused. Someone who isn't in `people` can't be checked for conflicts.
+2. **No matching role:** refused.
+3. **A conflict from `separate_from`:** refused. Conflicts come from the run's own record:
+   - `author`: anyone with a commit to the stage's output in the version being approved (a hand fix, a PR fixup, a person's delivery). The orchestrator's own commits don't count.
+   - `requester`: whoever saved each version of `request.md` (`run --requested-by`, default `git config user.email`), and anyone who committed to it. If a version's author wasn't recorded (a run started before this, or an edit picked up without `--requested-by`), *everyone* is refused until the request is saved again with a name.
+   - a stage id: anyone who committed to that stage's output or approved it.
+   - If authors can't be checked (e.g. a PR head that isn't available), the approval is refused.
+4. **Otherwise** the approval is recorded for that exact commit (the `approvals` table). With `min_approvers` > 1 the stage keeps waiting (`HITL_APPROVAL_RECORDED`, "1 of 2"); the same person approving twice counts once. Approvals of an earlier version don't count after a re-run.
+
+A refusal is recorded as `APPROVAL_REJECTED` with the reason. `cli.py approve` and `pr review --approve` refuse it up front with that reason. A PR approval the rules don't accept is ignored: the PR doesn't merge, and the rejection is recorded once. `status` shows what each waiting gate still needs and who's excluded:
+
+```
+release_readiness    AWAITING_APPROVAL    1 ...
+  └─ approval: 1 of 2 approvals (dana); needs 2 approvers; role release-manager; not author, requester, implementation, testing; excluded: ben, chen, pat
+```
+
+Stages without `approval` behave as before: anyone may approve.
+
+**Who is "anyone"?** `cli.py` takes the identity from `--approver` / `--reviewer`, or from `git config user.email`. Both are self-asserted: on one machine these rules stop mistakes, not someone determined to get around them. GitHub reviews carry the reviewer's authenticated login, and GitHub itself stops a PR's author from approving it. For a stronger guarantee on GitHub, pair these rules with branch protection (required reviews, CODEOWNERS), so a person can't merge without them; a merge that skips them is recorded as `APPROVAL_BYPASSED`.
+
+**Demo:** in step 8 of `cli.py demo`, ben (a release manager who approved the implementation PR) is refused for the release. dana's approval is recorded as 1 of 2, and eli's completes it. The requester (pat) and the testing approver (chen) are excluded throughout.
+
 ---
 
 ## Workflow YAML reference
@@ -467,6 +511,8 @@ workflow:
     remote: origin                  # github only
     max_rounds: 3                   # change requests per PR before the stage fails
     blocked_issues: true            # a STAGE-BLOCKED agent opens an issue asking for help
+  people:                           # who may approve gated stages (#16)
+    ana: {roles: [architect], emails: [ana@example.com], github: ana-gh}
 
 stages:
   - id: testing                     # "request" is reserved
@@ -476,6 +522,10 @@ stages:
     seed_from: [implementation]     # folder stages: read-only copies of these dependencies
     requires_hitl: false
     review: pr                      # deliver as a pull request; review replaces requires_hitl
+    approval:                       # who may approve the gate (requires_hitl, review: pr or human stages; #16)
+      roles: [qa]                   # any one of these (default: any listed person)
+      min_approvers: 1              # distinct people (default 1)
+      separate_from: [author, implementation]   # author, requester, or stage ids
     max_retries: 2                  # attempts = max_retries + 1  (default 2)
     timeout: 20m                    # each agent attempt (s, m, h, d or w)
     max_cost_usd: 5                 # one run of the stage: all its attempts, fallback included
@@ -518,6 +568,8 @@ Loading checks:
 - `executor` is `agent` (the default) or `human`; `assignees`, `due_in`, `escalate_to` and `brief` only appear on human stages, which don't set `requires_hitl` (review is their approval);
 - `exit_gate` and `entry_gate` use only the checks listed below; `entry_gate` names only the stage's inputs, and uses `required_files` only for folder inputs;
 - `workflow.limits` uses only the three settings above; `max_cost_usd` values are positive numbers; `timeout` and `max_cost_usd` aren't set on human stages (they have `due_in`);
+- `workflow.people` entries use only `roles`, `emails` and `github`, and no id, email or login belongs to two people;
+- `approval` is only on gated stages, uses only `roles`, `min_approvers` (a positive integer) and `separate_from` (`author`, `requester` or other stage ids); each role is held by someone in `people`, so the gate can pass;
 - `fallback.agent` changes at least one of `role`, `prompt_template`, `allowed_tools` and `model`, and keeps `Read` if the stage has inputs; `rollback.to` is `none` or `last_good`; human stages set neither.
 
 **GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
@@ -554,14 +606,14 @@ Placeholders in `shell_check`:
 
 | Command | What it does |
 |---|---|
-| `run [--live] --run-id ID [--request TEXT \| --request-file PATH]` | Starts or resumes a run. A request is required on a run's first start; a new one re-runs the affected stages |
-| `approve [--live] --run-id ID --node STAGE --approver WHO` | Approves a stage waiting at a gate, then continues the run. On the local forge, for a `review: pr` stage, this approves its PR |
+| `run [--live] --run-id ID [--request TEXT \| --request-file PATH] [--requested-by WHO]` | Starts or resumes a run. A request is required on a run's first start; a new one re-runs the affected stages. Whoever saves a request is recorded (default `git config user.email`) for `separate_from: [requester]` |
+| `approve [--live] --run-id ID --node STAGE [--approver WHO]` | Approves a stage waiting at a gate, then continues the run. On the local forge, for a `review: pr` stage, this approves its PR. The approver defaults to `git config user.email`; a stage's `approval` rules may refuse them (#16) |
 | `pr list \| show --pr N [--diff] \| review --pr N (--approve \| --request-changes \| --comment) [--body TEXT] [--reviewer WHO] [--live] \| close --pr N [--by WHO]` | Pull requests on the local forge (`--run-id ID` on each). `review` continues the run unless it's a comment |
 | `task list \| show --node STAGE \| checkout --node STAGE --path DIR \| close --node STAGE [--by WHO] [--comment TEXT]` | Assignments for human stages and issues for blocked stages (`--run-id ID` on each). `show` and `close` are for the local forge |
 | `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
-| `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages |
+| `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages and what each gate with `approval` rules still needs |
 | `history --run-id ID [--node STAGE]` | Shows who changed each artifact: agent attempts and developer commits, with SHAs and authors |
-| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover, end-to-end latency, agent calls, timeouts and agent spend |
+| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover, end-to-end latency, agent calls, timeouts, estimated agent spend, and rejected and bypassed approvals |
 | `stop --run-id ID [--reason TEXT] [--by WHO] [--clear]` | Stops one run, cancelling a running agent call within seconds; `--clear` lets it run again |
 | `stop [--clear]` | Sets or clears the global SAFE_STOP, for every run |
 | `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
@@ -596,8 +648,9 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 | `decision_lineage` | One row per accepted output: the input hashes it was built from, the artifact path, the rationale, the commit SHA and its author. Live runs include the role, tools, cost, and the agent's summary for folder stages. Developer commits are rows with attempt 0 and the commit subject as the rationale; rollbacks are rows with attempt 0 and prompt hash `rollback` |
 | `stage_prs` | Each `review: pr` stage's current PR: number, URL, branch, base and head commits, state, review rounds, and review feedback waiting for the next revision |
 | `stage_tasks` | Each stage's assignment or blocked-stage issue: number, URL, branch, base commit, state, the last commit checked, due date, whether it was escalated, and the blocked reason |
+| `approvals` | Each accepted approval of a gated stage: the commit approved, the identity given, the person it matched, and whether it came from `approve` or a PR |
 | `local_prs`, `local_issues`, `local_pr_activity` | The local forge: PRs and issues (one numbering, as on GitHub), and their reviews, comments and checks |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `AGENT_CALL`, `AGENT_TIMEOUT`, `USAGE_LIMIT_REACHED`, `STAGE_BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `RUN_STOPPED`, `RUN_RESUMED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVAL_RECORDED`, `HITL_APPROVED`, `APPROVAL_REJECTED`, `APPROVAL_BYPASSED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `AGENT_CALL`, `AGENT_TIMEOUT`, `USAGE_LIMIT_REACHED`, `STAGE_BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `RUN_STOPPED`, `RUN_RESUMED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -614,7 +667,9 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **The GitHub forge is tested against GitHub with one account.** A run against a private GitHub repository opened, closed and merged real PRs: commit statuses, review and inline-comment parsing, a reviewer's fixup, a merge by a person, a closed PR, a direct push to `main`, and reopening a PR on a reused branch all worked. Approve and request-changes reviews weren't possible there (GitHub refuses them from the PR's author), so those paths are tested against a stand-in `gh` only, as are conflicts and refused merges.
 - **People's paths on GitHub, partly.** Assignment, escalation, failing and passing checks, a person merging, and a blocked issue closing itself ran against GitHub. Closing an assignment, adopting a PR the person opened, and requested changes on a human stage are tested on the local forge only.
 - **A human stage's PR can touch other artifacts.** The person's branch is checked for the stage's own artifact, but if it also changes another stage's files, those changes merge too. They're recorded as that stage's external changes (#12) and re-run what depends on them, rather than being refused.
-- **`request.md` is committed by the orchestrator** when the CLI saves it, so a hand edit to it is attributed to the orchestrator.
+- **`request.md` is committed by the orchestrator** when the CLI saves it; who saved it is recorded in `REQUEST_COMMITTED` (`--requested-by`). A hand edit picked up by a later command is committed without a name, which makes `separate_from: [requester]` refuse everyone until the request is saved again with one.
+- **Local identities are self-asserted.** `--approver`, `--reviewer`, `--requested-by` and `git config user.email` are whatever the person typing says. Approval rules stop honest mistakes on one machine; against someone acting deliberately, they're only as strong as the forge's identities (GitHub logins) and its branch protection. Commit authors are taken from git, which is also self-asserted unless commits are signed and verified (not built).
+- **Separation of duties looks at this run only.** A person's involvement in another run, or outside the run's workspace, isn't seen.
 - **The local forge has no remote.** With `forge: local`, getting a change from elsewhere into a run workspace (`git pull`) is left to you; with `forge: github` the engine pulls.
 - **YAML changes aren't detected.** After editing a stage's prompt or gate, use `rerun --node <stage>`.
 - **Agents aren't sandboxed.** The agent works inside its staging folder and inputs are read-only, but a stage allowed `Bash` can still write anywhere on disk or undo the read-only permissions. Read-only copies are protected by the hash check (#6), but other files aren't. For real isolation, use Claude Code's sandbox settings or a container.
@@ -623,7 +678,6 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **Metric caveats.**
   - The mean time to recover only measures from `NODE_MARKED_STALE` to `NODE_COMPLETED`, so it includes time spent waiting for a human.
   - Blocked and rolled-back stages aren't counted.
-  - Approvers are recorded in `audit_events`, not in `decision_lineage.approved_by`.
 - **One process per run.** There's no locking, so two CLI processes working on the same run will conflict. Recovery from crashes depends on this: a starting process treats any `RUNNING` stage as abandoned, which would be wrong if another process were still working on it.
 - **Prompt and simulator limits.** Upstream file lists are capped at 200 paths per dependency in the prompt. The simulator only knows the stage IDs in `sdlc.yaml` (`demo-people` adds a blocking tester).
 
@@ -633,7 +687,8 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 
 | File | Responsibility |
 |---|---|
-| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, entry gates, attempts, retries and fallback agents, rollback to the last good version, change detection, approvals, blocked stages, seeding and promotion, delivering stages as PRs (opening, revising, merging), and people's work: assignments, delivery checks, deadlines, and blocked-stage issues |
+| `orchestrator/engine.py` | `StageSpec`, the DAG scheduler, entry gates, attempts, retries and fallback agents, rollback to the last good version, change detection, approvals (roles, approver counts and separation of duties), blocked stages, seeding and promotion, delivering stages as PRs (opening, revising, merging), and people's work: assignments, delivery checks, deadlines, and blocked-stage issues |
+| `orchestrator/governance.py` | `workflow.people`, matching an identity to a person, and stage `approval` rules |
 | `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs (fallbacks included), the policy guard, and the entry and exit gates; checks fallback and rollback settings |
 | `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |

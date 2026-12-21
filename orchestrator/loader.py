@@ -7,6 +7,7 @@ from typing import Callable, Dict, List, Optional
 import yaml
 
 from .engine import StageSpec
+from .governance import People, parse_approval
 from .workspace import run_shell
 
 # workflow.limits defaults: no cost limit; an agent attempt may take 30 minutes and
@@ -265,12 +266,20 @@ def load_workflow_from_yaml(
             )
         )
 
-    # Entry gates name other stages, so they're built once every stage is known.
+    # Entry gates and approval rules name other stages, so they're built once every stage is known.
     by_id = {spec.node_id: spec for spec in stages}
+    people = People.from_yaml(raw)
     for item in raw.get("stages", []):
+        spec = by_id[item["id"]]
         if item.get("entry_gate"):
-            spec = by_id[item["id"]]
             spec.entry_gate = make_entry_gate(spec, item["entry_gate"], by_id, Path(workspace_dir))
+        if "approval" in item:
+            if not (spec.requires_hitl or spec.review == "pr"):
+                raise ValueError(
+                    f"Stage '{spec.node_id}': approval needs a gate to apply to (requires_hitl: true, "
+                    f"review: pr, or executor: human)"
+                )
+            spec.approval = parse_approval(spec.node_id, item["approval"], people, set(by_id))
 
     return stages, agent_configs, yaml_policy_guard
 
@@ -378,6 +387,11 @@ def make_entry_gate(spec: StageSpec, cfg, by_id: Dict[str, StageSpec], workspace
 
 
 REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3, "blocked_issues": True}
+
+
+def load_people(yaml_path: str) -> People:
+    """The workflow's `people:` (see orchestrator.governance)."""
+    return People.from_yaml(yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {})
 
 
 def load_review_config(yaml_path: str) -> dict:

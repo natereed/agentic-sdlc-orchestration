@@ -124,6 +124,16 @@ class StateStore:
                     commit_sha TEXT,
                     author TEXT
                 );
+                CREATE TABLE IF NOT EXISTS approvals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    commit_sha TEXT,
+                    identity TEXT NOT NULL,
+                    person TEXT NOT NULL,
+                    via TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS stage_prs (
                     run_id TEXT NOT NULL,
                     node_id TEXT NOT NULL,
@@ -318,6 +328,31 @@ class StateStore:
                 [getattr(task, f) for f in fields] + [time.time()],
             )
 
+    def add_approval(self, run_id: str, node_id: str, commit_sha: Optional[str], identity: str, person: str, via: str):
+        """One person's approval of one version of a stage (a gate may need several)."""
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO approvals (run_id, node_id, commit_sha, identity, person, via, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, node_id, commit_sha, identity, person, via, time.time()),
+            )
+
+    def approvals(self, run_id: str, node_id: str, commit_sha: Optional[str] = None) -> List[sqlite3.Row]:
+        """Recorded approvals of a stage: of one version, or (commit_sha None) of any."""
+        query, params = "SELECT * FROM approvals WHERE run_id = ? AND node_id = ?", [run_id, node_id]
+        if commit_sha is not None:
+            query += " AND commit_sha IS ?"
+            params.append(commit_sha)
+        return self.conn.execute(query + " ORDER BY id", params).fetchall()
+
+    def events_of(self, run_id: str, event_type: str, node_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Metadata of every event of one type in the run (or one stage of it), oldest first."""
+        query, params = "SELECT metadata FROM audit_events WHERE run_id = ? AND event_type = ?", [run_id, event_type]
+        if node_id is not None:
+            query += " AND node_id = ?"
+            params.append(node_id)
+        return [json.loads(r["metadata"] or "{}") for r in self.conn.execute(query + " ORDER BY id", params)]
+
     def set_lineage_approval(self, run_id: str, node_id: str, commit_sha: str, approved_by: str):
         """Records who approved the lineage row for a reviewed commit."""
         with self.conn:
@@ -439,6 +474,8 @@ class StateStore:
             "end_to_end_latency_seconds": round(e2e_latency, 2),
             "agent_calls": sum(1 for e in events if e["event_type"] == "AGENT_CALL"),
             "agent_timeouts": sum(1 for e in events if e["event_type"] == "AGENT_TIMEOUT"),
+            "approvals_rejected": sum(1 for e in events if e["event_type"] == "APPROVAL_REJECTED"),
+            "approvals_bypassed": sum(1 for e in events if e["event_type"] == "APPROVAL_BYPASSED"),
             "usage_limit_pauses": sum(1 for e in events if e["event_type"] == "USAGE_LIMIT_REACHED"),
             # API-equivalent estimate from Claude Code, not a bill on a subscription plan.
             "agent_cost_usd_est": round(self.agent_spend(run_id), 4),
