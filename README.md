@@ -59,6 +59,28 @@ uv run python cli.py approve --live --run-id my-run --node architecture --approv
 
 Without `--live`, stages are executed by `SimulatedClaudeExecutor`, which returns canned output for the stage IDs in `sdlc.yaml`.
 
+### Tests
+
+```bash
+uv run python tests/run_all.py              # every check script, with a pass/fail line each
+uv run python tests/run_all.py pr approvals # just check_pr.py and check_approvals.py
+uv run python tests/check_limits.py         # one script, with every check it makes
+```
+
+Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per check and ends with `ALL PASS`; `run_all.py` exits 1 if any fails. They need no network or API access: agents are stand-in executors, and the GitHub and `claude` CLIs are stand-in scripts. Each builds its own temporary workspaces and state databases, so `.orchestrator/` is left alone. A full run takes about three minutes.
+
+| Script | Covers |
+|---|---|
+| `check_staging.py` | Folder stages: retries in place, failed attempts never reach the workspace, hand edits re-run downstream |
+| `check_external.py` | Developer commits recorded with their authors, uncommitted edits stop the run, a commit during a stage (#12, #13) |
+| `check_pr.py` | Stages delivered as PRs on the local forge: reviews, fixups, rounds, conflicts, merges by people (#14) |
+| `check_github.py` | The GitHub forge's git plumbing against a local bare remote, with a stand-in `gh` |
+| `check_human.py` | Stages done by people and blocked-stage issues (#3, #15) |
+| `check_failure.py` | Entry gates, fallback agents and rollback to the last good version (#2, #3a) |
+| `check_limits.py` | Timeouts, stage and run budgets, stopping one run, the live executor's budget flag and cleanup (#9, #10) |
+| `check_usage.py` | Pausing on a usage limit, and cost labels (#9) |
+| `check_approvals.py` | Approval roles, approver counts and separation of duties, including the CLI (#16) |
+
 ---
 
 ## The workflow DAG
@@ -694,6 +716,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place, and shell commands that can be killed with what they started |
 | `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, agent spend, stopping a run, SAFE_STOP |
+| `tests/` | Check scripts and `run_all.py` (see [Tests](#tests)) |
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
