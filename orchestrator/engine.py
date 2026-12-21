@@ -3,7 +3,6 @@ import dataclasses
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from .workspace import (
     make_read_only,
     promote,
     reset_staging,
+    run_shell,
 )
 
 
@@ -72,6 +72,13 @@ class StageSpec:
     # Runs first (in the run workspace), to undo effects outside it, e.g. a deployment.
     rollback_command: Optional[str] = None
     rollback_timeout: float = 600.0
+    # Limits on one agent attempt (seconds) and on one run of the stage: all its
+    # attempts, the fallback's included (dollars, as reported by the agent).
+    timeout: Optional[float] = None
+    max_cost_usd: Optional[float] = None
+    # Set by the engine on the copy passed to the executor: the most this call
+    # may spend, from what's left of the stage's and the run's budgets.
+    call_budget_usd: Optional[float] = None
 
     @property
     def artifact_ref(self) -> str:
@@ -86,6 +93,30 @@ REQUEST_FILENAME = "request.md"
 # An agent that can't do its stage replies with this line instead of a deliverable.
 # A blocked stage fails at once: retrying won't supply a missing input.
 BLOCKED_RE = re.compile(r"^STAGE-BLOCKED:\s*(.+)$", re.MULTILINE)
+
+
+class AgentStopped(Exception):
+    """The run was stopped while an agent call was in progress; the call was cancelled."""
+
+
+class AgentTimeout(TimeoutError):
+    """An agent call ran past the stage's timeout and was cancelled. Counts as a failed attempt."""
+
+
+# Halt reasons the engine sets itself start with this; the next run clears them.
+USAGE_LIMIT_PAUSE = "usage limit reached"
+
+
+class UsageLimitReached(Exception):
+    """The agent's plan hit its usage limit. Not a failed attempt: the run pauses until it resets.
+
+    Executors raise this (with the reset time, if known) instead of an ordinary error.
+    """
+
+    def __init__(self, message: str, resets: Optional[str] = None, cost_usd: Optional[float] = None):
+        super().__init__(message)
+        self.resets = resets
+        self.cost_usd = cost_usd
 
 
 class UncommittedChanges(RuntimeError):
@@ -108,7 +139,10 @@ class UpstreamArtifact:
 
 
 # Signature for the worker that invokes Claude Code CLI/SDK:
-# (spec, upstream, feedback, staging_dir) -> (reply, rationale).
+# (spec, upstream, feedback, staging_dir) -> (reply, rationale), or
+# (reply, rationale, usage) where usage may hold "cost_usd". An exception may
+# carry a cost_usd attribute, so failed calls count against budgets too. The
+# executor must clean up (e.g. kill its subprocess) when it's cancelled.
 # staging_dir is the agent's working folder for this stage; for folder stages,
 # the files it leaves there are the artifact.
 AgentExecutorFn = Callable[
@@ -128,6 +162,8 @@ class OrchestrationEngine:
         max_review_rounds: int = 3,
         blocked_issues: bool = True,
         clock: Callable[[], float] = time.time,
+        max_run_cost_usd: Optional[float] = None,
+        poll_interval: float = 1.0,
     ):
         self.store = store
         self.stages: Dict[str, StageSpec] = {s.node_id: s for s in stages}
@@ -144,6 +180,10 @@ class OrchestrationEngine:
         # Stages that failed this round and roll back to their last good version;
         # done between rounds, when no stage is running.
         self._pending_rollbacks: List[tuple[str, str]] = []
+        # Dollars all agent calls in a run may spend (None: no limit).
+        self.max_run_cost_usd = max_run_cost_usd
+        # How often a waiting agent call checks for a stop request and its timeout.
+        self.poll_interval = poll_interval
         self._validate_dag()
         reviewed = [s.node_id for s in stages if s.review == "pr"]
         if reviewed and forge is None:
@@ -156,6 +196,8 @@ class OrchestrationEngine:
                 spec.fallback_retries is not None or spec.rollback_to != "none" or spec.rollback_command
             ):
                 raise ValueError(f"Stage '{spec.node_id}': fallback and rollback apply to agent stages only")
+            if spec.executor == "human" and (spec.timeout or spec.max_cost_usd):
+                raise ValueError(f"Stage '{spec.node_id}': timeout and max_cost_usd apply to agent stages only")
             if spec.rollback_to not in ("none", "last_good"):
                 raise ValueError(f"Stage '{spec.node_id}': rollback_to must be 'none' or 'last_good'")
         for spec in stages:
@@ -394,13 +436,15 @@ class OrchestrationEngine:
         self._commit_request(run_id)
         self._publish_base()
         self._recover_interrupted(run_id)
+        self._clear_usage_pause(run_id)
         self._sync_round(run_id, artifacts)
         self.propagate_upstream_drift(run_id, artifacts)
 
         while True:
-            if self.store.is_safe_stopped(run_id):
-                self.store.emit_event(run_id, "SAFE_STOP_TRIGGERED")
-                return "HALTED"
+            halted = self.store.halt_reason(run_id)
+            if halted:
+                self.store.emit_event(run_id, "SAFE_STOP_TRIGGERED", metadata={"reason": halted})
+                return "USAGE_LIMIT" if self.store.usage_pause(run_id) else "HALTED"
 
             # A developer may have committed, or a reviewer acted, while the last round ran.
             if self._sync_round(run_id, artifacts):
@@ -422,6 +466,19 @@ class OrchestrationEngine:
                     )
                     if deps_done:
                         runnable.append(spec)
+
+            # With the run's budget used up, agents can't start; people's stages,
+            # reviews and merges carry on.
+            over_budget = self._run_budget_left(run_id) == 0
+            if over_budget and any(s.executor == "agent" for s in runnable):
+                waiting = [s.node_id for s in runnable if s.executor == "agent"]
+                runnable = [s for s in runnable if s.executor != "agent"]
+                if not runnable:
+                    self.store.emit_event(run_id, "RUN_BUDGET_EXCEEDED", metadata={
+                        "spent_usd": round(self.store.agent_spend(run_id), 4),
+                        "max_cost_usd": self.max_run_cost_usd, "waiting": waiting,
+                    })
+                    return "BUDGET_EXCEEDED"
 
             if not runnable:
                 if any(r.status == NodeStatus.AWAITING_APPROVAL for r in records.values()):
@@ -592,6 +649,7 @@ class OrchestrationEngine:
         review_feedback: Optional[str] = None,
     ):
         feedback: Optional[str] = review_feedback
+        stage_spent = 0.0  # this run of the stage: all its attempts
         # The agent's attempts (1 + max_retries), then, if configured, the fallback
         # agent's. Each is the same stage run with other agent settings.
         schedule = [spec] * (spec.max_retries + 1)
@@ -613,6 +671,24 @@ class OrchestrationEngine:
                     run_id, "NODE_FALLBACK_STARTED", spec.node_id,
                     metadata={"attempt": attempt, "after_attempts": attempt - 1, "error": feedback},
                 )
+            if self._run_budget_left(run_id) == 0:
+                # Not the stage's fault: it re-runs once the budget is raised.
+                self._mark_interrupted(
+                    run_id, rec, f"Run budget of ${self.max_run_cost_usd:.2f} used up before attempt {attempt}; "
+                    f"raise workflow.limits.max_cost_usd to continue", reason="run_budget",
+                )
+                return
+            stage_left = None if spec.max_cost_usd is None else spec.max_cost_usd - stage_spent
+            if stage_left is not None and stage_left <= 0:
+                feedback = (
+                    f"Stage budget of ${spec.max_cost_usd:.2f} used up after {attempt - 1} attempts "
+                    f"(${stage_spent:.2f}). Last error: {rec.last_error}"
+                )
+                rec.last_error = feedback
+                self.store.emit_event(run_id, "STAGE_BUDGET_EXCEEDED", spec.node_id, metadata={
+                    "spent_usd": round(stage_spent, 4), "max_cost_usd": spec.max_cost_usd, "attempts": attempt - 1,
+                })
+                break
             rec.attempt = attempt
             start_ts = time.time()
             try:
@@ -621,7 +697,10 @@ class OrchestrationEngine:
                 # 2. Invoke Claude Code Executor (with the fallback agent's settings, if
                 # the agent's own attempts are used up). The feedback carries the last
                 # failure, so the fallback starts from what went wrong.
-                reply, rationale = await self.executor(agent_spec, upstream_ctx, feedback, staging)
+                reply, rationale, cost = await self._call_agent(
+                    run_id, spec, agent_spec, upstream_ctx, feedback, staging, attempt, stage_left,
+                )
+                stage_spent += cost
                 if fallback:
                     rationale = f"[fallback agent] {rationale}"
 
@@ -722,7 +801,23 @@ class OrchestrationEngine:
                     self.store.emit_event(run_id, "NODE_FALLBACK_SUCCEEDED", spec.node_id, metadata={"attempt": attempt})
                 return
 
+            except AgentStopped as stop:
+                self._mark_interrupted(
+                    run_id, rec, f"Interrupted during attempt {attempt} ({stop}); re-runs on resume",
+                    reason="stopped",
+                )
+                return
+            except UsageLimitReached as limit:
+                # Retrying can't help until the limit resets: pause the whole run
+                # (other running calls are cancelled) and don't count the attempt.
+                self._pause_for_usage_limit(run_id, spec.node_id, limit)
+                self._mark_interrupted(
+                    run_id, rec, f"Paused during attempt {attempt}: {limit}; re-runs when the run resumes",
+                    reason="usage_limit",
+                )
+                return
             except Exception as err:
+                stage_spent += getattr(err, "cost_usd", 0) or 0
                 # Keep the review in front of the agent on every retry, not just the first.
                 feedback = (
                     f"{review_feedback}\n\nYour last revision also failed validation: {err}"
@@ -790,6 +885,101 @@ class OrchestrationEngine:
             metadata={"commits": [c.to_dict() for c in commits], "uncommitted": uncommitted},
         )
         return True
+
+    # -- agent calls: timeouts, budgets, stopping a run mid-call -----------------
+
+    def _run_budget_left(self, run_id: str) -> Optional[float]:
+        """Dollars the run may still spend on agents (never below 0), or None for no limit."""
+        if self.max_run_cost_usd is None:
+            return None
+        return max(0.0, self.max_run_cost_usd - self.store.agent_spend(run_id))
+
+    async def _call_agent(
+        self, run_id: str, spec: StageSpec, agent_spec: StageSpec, upstream_ctx: Dict[str, UpstreamArtifact],
+        feedback: Optional[str], staging: Path, attempt: int, stage_left: Optional[float],
+    ) -> tuple[str, str, float]:
+        """Calls the executor, cancelling it on timeout or when the run is stopped.
+
+        Each call is recorded as AGENT_CALL with its duration, outcome and reported
+        cost, which is what budgets are counted from. Returns (reply, rationale, cost).
+        """
+        limits = [x for x in (stage_left, self._run_budget_left(run_id)) if x is not None]
+        call_spec = dataclasses.replace(agent_spec, call_budget_usd=min(limits) if limits else None)
+        task = asyncio.ensure_future(self.executor(call_spec, upstream_ctx, feedback, staging))
+        started = time.monotonic()
+        deadline = started + spec.timeout if spec.timeout else None
+        outcome, cost, error = "ok", None, None
+        try:
+            while True:
+                wait = self.poll_interval if deadline is None else max(0.0, min(self.poll_interval, deadline - time.monotonic()))
+                done, _ = await asyncio.wait({task}, timeout=wait)
+                if done:
+                    result = task.result()
+                    break
+                halted = self.store.halt_reason(run_id)
+                if halted:
+                    outcome = "stopped"
+                    await self._cancel(task)
+                    raise AgentStopped(halted)
+                if deadline is not None and time.monotonic() >= deadline:
+                    outcome = "timeout"
+                    await self._cancel(task)
+                    self.store.emit_event(run_id, "AGENT_TIMEOUT", spec.node_id, metadata={
+                        "attempt": attempt, "timeout_s": spec.timeout,
+                    })
+                    raise AgentTimeout(
+                        f"Agent call timed out after {spec.timeout:.0f}s and was stopped; "
+                        f"do less per attempt, or the stage's timeout is too short"
+                    )
+        except (AgentStopped, AgentTimeout):
+            raise
+        except UsageLimitReached as err:
+            outcome, cost, error = "usage_limit", err.cost_usd, str(err)[:500]
+            raise
+        except Exception as err:
+            outcome, cost, error = "error", getattr(err, "cost_usd", None), str(err)[:500]
+            raise
+        finally:
+            meta = {"attempt": attempt, "agent": agent_spec.agent_variant, "outcome": outcome,
+                    "budget_usd": call_spec.call_budget_usd}
+            if outcome == "ok":
+                usage = result[2] if len(result) > 2 and isinstance(result[2], dict) else {}
+                cost = usage.get("cost_usd")
+            if cost is not None:
+                meta["cost_usd"] = cost
+            if error:
+                meta["error"] = error
+            self.store.emit_event(
+                run_id, "AGENT_CALL", spec.node_id, duration_ms=(time.monotonic() - started) * 1000, metadata=meta,
+            )
+        return result[0], result[1], float(cost or 0)
+
+    def _pause_for_usage_limit(self, run_id: str, node_id: str, limit: UsageLimitReached):
+        reason = USAGE_LIMIT_PAUSE + (f"; resets {limit.resets}" if limit.resets else "")
+        if not self.store.usage_pause(run_id):  # parallel stages may hit it together
+            self.store.set_halted(run_id, True, reason)
+            self.store.emit_event(run_id, "USAGE_LIMIT_REACHED", node_id, metadata={
+                "resets": limit.resets, "detail": str(limit)[:500],
+            })
+
+    def _clear_usage_pause(self, run_id: str):
+        """A run paused by a usage limit tries again whenever it's run.
+
+        If the limit hasn't reset, the first agent call fails at once and pauses it
+        again. A stop set by a person is never cleared here.
+        """
+        reason = self.store.usage_pause(run_id)
+        if reason:
+            self.store.set_halted(run_id, False)
+            self.store.emit_event(run_id, "RUN_RESUMED", metadata={"by": ORCHESTRATOR_NAME, "after": reason})
+
+    @staticmethod
+    async def _cancel(task: asyncio.Future):
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     # -- accepted versions, and rollback to the last good one ------------------
 
@@ -890,16 +1080,12 @@ class OrchestrationEngine:
             "python": sys.executable,
         }.items():
             cmd = cmd.replace("{" + key + "}", shlex.quote(value))
-        try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=self.workspace_dir, capture_output=True, text=True,
-                timeout=spec.rollback_timeout,
-            )
-        except subprocess.TimeoutExpired:
+        status, out, err = run_shell(cmd, self.workspace_dir, spec.rollback_timeout)
+        output = f"{out}{err}".strip()
+        if status is None:
             return False, f"timed out after {spec.rollback_timeout:.0f}s"
-        output = f"{proc.stdout}{proc.stderr}".strip()
-        if proc.returncode != 0:
-            return False, output or f"exit status {proc.returncode}"
+        if status != 0:
+            return False, output or f"exit status {status}"
         return True, output
 
     def _restore_last_good(

@@ -7,7 +7,7 @@ What it provides:
 - **Declarative stages.** Each stage's agent role, prompt, allowed tools, dependencies and exit gates live in `workflows/sdlc.yaml`.
 - **Staged, all-or-nothing output.** Every attempt works in a private staging folder. Nothing in the run's workspace changes until the policy check and exit gate pass.
 - **Verifiable gates.** Gates check structure, run real commands such as compilers and test suites, and parse JSON, so they don't depend on what the agent says about its own work.
-- **Recovery.** Failed attempts are retried with the failure fed back to the agent. Changing an upstream output re-runs everything after it. An agent can stop the run and explain why. A kill switch halts everything.
+- **Recovery.** Failed attempts are retried with the failure fed back to the agent. Changing an upstream output re-runs everything after it. An agent can stop the run and explain why. A run can be stopped on its own, or every run with a kill switch; either cancels an agent call in progress. Agent attempts and checks have timeouts, and agent spend has budgets per stage and per run.
 - **Every change has an author.** Each run's workspace is a git repository. Accepted stage output is committed by the orchestrator; a developer's commit to an artifact (a merged PR, a hand fix) is recorded with its author and re-runs whatever depends on it. Promotion never overwrites a change made while a stage ran. See [the design note](docs/design/developer-prs.md).
 - **Code review through pull requests.** Stages marked `review: pr` don't commit to the run's branch: their output goes on a branch and a PR. Approval merges it; "changes requested" sends the review back to the agent, which pushes a revision. PRs live on a built-in local forge or on GitHub.
 - **People as executors.** A stage marked `executor: human` is assigned to a person through an issue, with a brief, a branch and a due date. Each push is checked with the stage's exit gate; once it passes, the work is reviewed and merged as a PR. A blocked agent opens an issue asking for help, which closes itself once a fix gets the stage past the block.
@@ -173,7 +173,8 @@ stateDiagram-v2
     RUNNING --> ROLLED_BACK: every attempt failed, fallback included
     ROLLED_BACK --> COMPLETED: rollback to last_good restored it
     STALE --> COMPLETED: restored by another stage's rollback
-    RUNNING --> STALE: interrupted by SAFE_STOP or a crash
+    RUNNING --> STALE: run stopped, SAFE_STOP, run budget used up, or a crash
+    RUNNING --> ROLLED_BACK: stage budget used up
     RUNNING --> STALE: artifact changed while running (PROMOTE_CONFLICT)
 
     COMPLETED --> STALE: upstream output changed, request changed, or cli.py rerun
@@ -188,7 +189,9 @@ stateDiagram-v2
 - `AWAITING_APPROVAL`: nothing can run until someone approves a gate.
 - `AWAITING_HUMAN`: nothing can run until a person delivers an assigned stage, and no gate is waiting.
 - `BLOCKED_OR_FAILED`: nothing can run and no gate is waiting, because a stage is `FAILED` or `ROLLED_BACK`.
-- `HALTED`: SAFE_STOP was triggered.
+- `BUDGET_EXCEEDED`: an agent stage is ready but the run has spent `workflow.limits.max_cost_usd`.
+- `USAGE_LIMIT`: Claude's plan hit its usage limit, so the run is paused (#9).
+- `HALTED`: the run was stopped (`stop --run-id`), or SAFE_STOP is on.
 
 Upstream changes are checked whenever `run`, `approve` or `rerun` starts, and again before each round of stages. Developers' commits to artifacts are recorded first (#12); then each accepted output is compared with what's on disk. If an output changed, every stage after it becomes `STALE`, including stages that previously failed, since their inputs are now different.
 
@@ -224,7 +227,7 @@ Each walkthrough covers what triggers the failure, what the engine does, the aud
     - other stages are checked against the restored files. One whose last accepted version was built on exactly those inputs is `COMPLETED` again (`NODE_RESTORED`); this is usually the stages after the failed one, which the reverted change had made `STALE`. One whose inputs no longer match what it was built on, such as a parallel stage that already ran on the reverted version, becomes `STALE` and re-runs;
     - an open PR for the failed stage is closed, and an open blocked-stage issue is closed with a note.
 
-    The restore runs between rounds, when no stage is running. It is skipped, with the reason in `NODE_ROLLBACK` and `last_error`, if the stage was never accepted together with its inputs, if a stage upstream isn't `COMPLETED`, if those files have uncommitted changes, or if SAFE_STOP is on.
+    The restore runs between rounds, when no stage is running. It is skipped, with the reason in `NODE_ROLLBACK` and `last_error`, if the stage was never accepted together with its inputs, if a stage upstream isn't `COMPLETED`, if those files have uncommitted changes, or if the run is stopped.
 
 In effect, a change that the pipeline can't carry through is reverted, and the run returns to the last state in which everything was accepted. `NODE_ROLLBACK` lists what was reverted (`reverted`, which can include `request`); `status` shows `Rolled back to its last good version (...)` on the stage.
 
@@ -309,21 +312,48 @@ testing   FAILED   1
 
 **(live)** Re-running `live-test-001` with the webhook request replaced the two "BLOCKED" placeholder documents described in #3.
 
-### 9. Claude Code itself fails
+### 9. Claude Code fails, hangs, or costs too much
 
-**Trigger:** `claude` exits non-zero, or returns JSON with `"is_error": true`. Examples: an authentication problem, rate limiting, or a tool denied in headless mode.
+**Trigger:** `claude` exits non-zero, or returns JSON with `"is_error": true`. Examples: an authentication problem, an API error, a tool denied in headless mode, or the call reaching its `--max-budget-usd`.
 
-**Engine:** raises `RuntimeError("Claude CLI error: ...")`, which is retried like any other failed attempt (#1, then #2). The stderr text becomes the feedback.
+**Engine:** raises `Claude CLI error: ...`, which is retried like any other failed attempt (#1, then #2). The error text becomes the feedback. What the call cost still counts against budgets.
 
-### 10. SAFE_STOP, or a crash, mid-run
+Every agent call is recorded as `AGENT_CALL`, with its duration, outcome (`ok`, `error`, `timeout`, `stopped` or `usage_limit`), the budget it was given and the cost Claude reported. Budgets are counted from these.
 
-**Trigger:** `cli.py stop` creates `.orchestrator/SAFE_STOP`, which halts every run. The same result follows if the orchestrator process is killed.
+**What the dollar figures are.** The orchestrator doesn't price anything: it reads `total_cost_usd` from Claude Code's JSON reply. Claude Code computes that from the call's tokens at API list prices for the model. With an API key that's what you're billed. On a subscription plan (Pro, Max, Team) it isn't a charge: it's an *API-equivalent estimate* of how much work the agents did, which is why `status` shows `Agent usage: est. $…` and `metrics` reports `agent_cost_usd_est`. Budgets are still useful there, as a cap on how much of the plan a runaway stage can use.
 
-- The stop is checked before each batch of stages and before each attempt. A Claude call that is already running finishes, and the stage moves on to its policy check and gates as usual. `run` returns `HALTED` and records `SAFE_STOP_TRIGGERED`.
-- **If the stop lands between two attempts of a stage**, the stage is set to `STALE` instead of being left `RUNNING`. Its `last_error` explains why (`Interrupted by SAFE_STOP before attempt N`), and `NODE_INTERRUPTED` is recorded with reason `safe_stop`.
+- **Usage limit (subscription plans).** When the plan's limit is hit, Claude replies with a message like `You've hit your limit · resets 3pm` or `Claude AI usage limit reached|<time>`. The live executor recognises these (as an error, or as a short reply that isn't a deliverable) and raises `UsageLimitReached` instead of an ordinary error, because no retry can succeed until the limit resets. The engine then:
+  - pauses the whole run (`runs.halted`, reason `usage limit reached; resets …`) and records `USAGE_LIMIT_REACHED` once;
+  - cancels any other agent call running in parallel;
+  - sets the interrupted stages to `STALE` (`NODE_INTERRUPTED`, reason `usage_limit`), **without counting the attempt**, so no retries, fallback or rollback are used up;
+  - returns `USAGE_LIMIT`; `status` shows `PAUSED: usage limit reached; resets …`.
+
+  Unlike a person's stop, the pause clears itself: the next `run`, `approve` or `rerun` lifts it (`RUN_RESUMED` by the orchestrator) and tries again. If the limit hasn't reset, the first call fails at once and the run pauses again. A stop set by a person is never cleared this way. API rate limits (HTTP 429) aren't usage limits: Claude Code retries those itself, and if it gives up they're ordinary errors.
+
+- **Timeout.** Each attempt may take the stage's `timeout` (default `workflow.limits.stage_timeout`, 30 minutes). Past that, the engine cancels the call, and the executor kills Claude and everything it started. This is recorded as `AGENT_TIMEOUT`, and the attempt fails with `Agent call timed out after Ns`, so it's retried with that as feedback. An exit gate's `shell_check` likewise gets the gate's `timeout` (default `workflow.limits.check_timeout`, 10 minutes). After that the check is killed with its whole process group, and the attempt fails with `Shell check timed out`.
+- **Stage budget** (`max_cost_usd` on a stage). This covers one run of the stage: all its attempts, the fallback's included. Each call is given what's left as `--max-budget-usd`. Once it's spent, no further attempt starts (`STAGE_BUDGET_EXCEEDED`), and the stage is `ROLLED_BACK` with its rollback settings, as in #2.
+- **Run budget** (`workflow.limits.max_cost_usd`). This covers every agent call in the run, and calls are capped at what's left of it too. Once it's spent:
+  - a stage between attempts is set to `STALE`, since it isn't the stage's fault (`NODE_INTERRUPTED`, reason `run_budget`);
+  - no agent stage starts, and `run` returns `BUDGET_EXCEEDED` (`RUN_BUDGET_EXCEEDED` names the stages waiting);
+  - people's stages, reviews and merges carry on.
+
+  Raise the limit in the workflow and `run` again.
+
+  On a subscription plan these budgets are counted in the same API-equivalent dollars; they cap work done, not money spent.
+
+### 10. A run is stopped, SAFE_STOP, or a crash mid-run
+
+**Trigger:**
+- `cli.py stop --run-id ID [--reason TEXT] [--by WHO]` stops one run (`runs.halted`, `RUN_STOPPED`). Other runs carry on.
+- `cli.py stop` creates `.orchestrator/SAFE_STOP`, which halts every run.
+- Or the orchestrator process is killed.
+
+- **A stop is checked before each batch of stages and before each attempt, and every second while an agent call is running.** A running call is cancelled; Claude and its child processes are killed. `run` returns `HALTED` and records `SAFE_STOP_TRIGGERED` with the reason.
+- **The interrupted stage is set to `STALE`**, not left `RUNNING`, with `last_error` saying why (`Interrupted during attempt N (run stopped: <reason>)`, or `before attempt N`), and `NODE_INTERRUPTED` is recorded. Nothing from the attempt was promoted.
+- **While stopped**, every `run`, `approve` or `rerun` returns `HALTED` at once (`approve` still records the approval), `status` shows `STOPPED:` with the reason, and pending rollbacks are skipped.
 - **If the process dies mid-stage** (a crash, Ctrl+C or `kill`), the stage is left `RUNNING`. The next `run`, `approve` or `rerun` resets any `RUNNING` stage to `STALE` before scheduling, and records `NODE_INTERRUPTED` with reason `left_running`. Nothing from the interrupted attempt was promoted, so re-running it from scratch is safe.
 
-**Recovery:** `cli.py stop --clear`, then a plain `cli.py run`. The interrupted stage re-runs from attempt 1, and its message is cleared when it passes. Both cases were confirmed with the simulator: `HALTED` then `COMPLETED`, and a left-over `RUNNING` stage re-run to `COMPLETED`.
+**Recovery:** `cli.py stop --run-id ID --clear` (`RUN_RESUMED`) or `cli.py stop --clear`, then a plain `cli.py run`. The interrupted stage re-runs from attempt 1, and its message is cleared when it passes.
 
 ### 11. Waiting for a human
 
@@ -428,6 +458,10 @@ workflow:
     block_patterns:                 # checked against every stage's output
       - pattern: 'AKIA[0-9A-Z]{16}'
         reason: "Hardcoded AWS Access Key detected"
+  limits:
+    max_cost_usd: 15                # all agent calls in a run, in Claude Code's API-equivalent dollars (default: no limit)
+    stage_timeout: 30m              # each agent attempt, unless a stage sets timeout (default 30m)
+    check_timeout: 10m              # each exit-gate shell_check, unless its gate sets timeout (default 10m)
   review:                           # for stages with review: pr
     forge: local                    # local (PRs in the state DB) or github (gh CLI + the workspace's remote)
     remote: origin                  # github only
@@ -443,6 +477,8 @@ stages:
     requires_hitl: false
     review: pr                      # deliver as a pull request; review replaces requires_hitl
     max_retries: 2                  # attempts = max_retries + 1  (default 2)
+    timeout: 20m                    # each agent attempt (s, m, h, d or w)
+    max_cost_usd: 5                 # one run of the stage: all its attempts, fallback included
     agent:
       role: "QA & Verification Engineer"        # --append-system-prompt
       allowed_tools: ["Read", "Write", "Bash"]  # --tools and --allowedTools; empty = Claude defaults
@@ -481,6 +517,7 @@ Loading checks:
 - `review` is `pr` or absent, and `workflow.review.forge` is `local` or `github`;
 - `executor` is `agent` (the default) or `human`; `assignees`, `due_in`, `escalate_to` and `brief` only appear on human stages, which don't set `requires_hitl` (review is their approval);
 - `exit_gate` and `entry_gate` use only the checks listed below; `entry_gate` names only the stage's inputs, and uses `required_files` only for folder inputs;
+- `workflow.limits` uses only the three settings above; `max_cost_usd` values are positive numbers; `timeout` and `max_cost_usd` aren't set on human stages (they have `due_in`);
 - `fallback.agent` changes at least one of `role`, `prompt_template`, `allowed_tools` and `model`, and keeps `Read` if the stage has inputs; `rollback.to` is `none` or `last_good`; human stages set neither.
 
 **GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
@@ -499,6 +536,7 @@ Run the orchestrator's `gh` as its own account (a bot user or GitHub App token),
 | `required_files: [path, ...]` | Each file exists in the staging folder |
 | `shell_check: "cmd"` | The command exits 0. It runs with the staging folder as its working directory |
 | `shell_check_forbid: [regex, ...]` | The `shell_check` output (stdout and stderr) matches none of these |
+| `timeout: 5m` | Not a check: how long `shell_check` may run before it's killed and fails |
 
 **Entry gate checks** are set per input and use the text checks above: `min_length`, `must_contain`, `must_match`, `must_not_match` and `json_fields`, run on the input's text (a folder input's files bundled as in "How a stage runs"). A folder input can also use `required_files`, paths inside that input's folder.
 
@@ -523,8 +561,9 @@ Placeholders in `shell_check`:
 | `rerun [--live] --run-id ID --node STAGE` | Marks a stage and everything after it `STALE`, then continues. Use this after changing a stage's YAML or to recover from #2 |
 | `status --run-id ID` | Shows each stage's status, attempt count, output hash and commit, plus the error for failed or stale stages |
 | `history --run-id ID [--node STAGE]` | Shows who changed each artifact: agent attempts and developer commits, with SHAs and authors |
-| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover and end-to-end latency |
-| `stop [--clear]` | Sets or clears the global SAFE_STOP |
+| `metrics --run-id ID` | Shows success rate, retries, rollbacks, mean time to recover, end-to-end latency, agent calls, timeouts and agent spend |
+| `stop --run-id ID [--reason TEXT] [--by WHO] [--clear]` | Stops one run, cancelling a running agent call within seconds; `--clear` lets it run again |
+| `stop [--clear]` | Sets or clears the global SAFE_STOP, for every run |
 | `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
 | `demo-people` | Runs the case 3 walkthrough on `workflows/sdlc-threat-model.yaml`. It resets `demo-people-001` and `.orchestrator/demo_people_state.db` |
 
@@ -558,7 +597,7 @@ Everything the orchestrator writes is under `.orchestrator/`, which git ignores:
 | `stage_prs` | Each `review: pr` stage's current PR: number, URL, branch, base and head commits, state, review rounds, and review feedback waiting for the next revision |
 | `stage_tasks` | Each stage's assignment or blocked-stage issue: number, URL, branch, base commit, state, the last commit checked, due date, whether it was escalated, and the blocked reason |
 | `local_prs`, `local_issues`, `local_pr_activity` | The local forge: PRs and issues (one numbering, as on GitHub), and their reviews, comments and checks |
-| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
+| `audit_events` | `NODE_COMPLETED`, `NODE_RETRY`, `NODE_ROLLBACK`, `NODE_RESTORED`, `NODE_BLOCKED`, `NODE_FALLBACK_STARTED`, `NODE_FALLBACK_SUCCEEDED`, `ENTRY_GATE_FAILED`, `HITL_CHECKPOINT_PAUSED`, `HITL_APPROVED`, `UPSTREAM_DRIFT_DETECTED`, `REQUEST_CHANGED`, `NODE_MARKED_STALE`, `NODE_INVALIDATED`, `NODE_INTERRUPTED`, `EXTERNAL_CHANGE`, `PROMOTE_CONFLICT`, `UNCOMMITTED_CHANGES`, `REQUEST_COMMITTED`, `PR_OPENED`, `PR_UPDATED`, `PR_CHANGES_REQUESTED`, `PR_MERGED`, `PR_CLOSED`, `PR_MERGE_CONFLICT`, `PR_MERGE_BLOCKED`, `PR_REVIEW_ROUNDS_EXHAUSTED`, `PR_SKIPPED`, `TASK_ASSIGNED`, `TASK_UPDATED`, `TASK_OVERDUE`, `TASK_CLOSED`, `TASK_COMPLETED`, `DELIVERY_CHECKS_PASSED`, `DELIVERY_CHECKS_FAILED`, `BLOCKED_ISSUE_OPENED`, `BLOCKED_ISSUE_UPDATED`, `BLOCKED_ISSUE_CLOSED`, `BLOCK_RESOLVED`, `BLOCK_ROLLED_BACK`, `AGENT_CALL`, `AGENT_TIMEOUT`, `USAGE_LIMIT_REACHED`, `STAGE_BUDGET_EXCEEDED`, `RUN_BUDGET_EXCEEDED`, `RUN_STOPPED`, `RUN_RESUMED`, `SAFE_STOP_TRIGGERED`, `WORKFLOW_COMPLETED`, each with timing and JSON metadata |
 
 For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook request took about 12 minutes of agent time and about $3–4. `implementation` was the most expensive stage, at about $1.70.
 
@@ -566,7 +605,9 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 
 ## Known limitations
 
-- **SAFE_STOP is global and checked between steps.** It doesn't interrupt a Claude call that's already running. The `runs.halted` column, which would stop a single run, is never set by the CLI.
+- **A stop doesn't interrupt a running exit-gate check**, only an agent call; the check finishes (or times out) first. People's stages aren't interrupted either: the engine just stops acting on them.
+- **Usage-limit messages are matched by text.** If Claude Code changes the wording, a limit is treated as an ordinary error again (retried, then fallback and rollback). The patterns are `USAGE_LIMIT_RE` in `cli.py`. The engine doesn't wait for the reset time itself; you run the workflow again.
+- **Budgets rely on the cost Claude reports**, an API-equivalent estimate (not a bill on a subscription plan). A call that's cancelled (timeout or stop) reports nothing, so its cost isn't counted; `--max-budget-usd` still capped it. Executors other than the live one report no cost unless they return it.
 - **Developer changes are checked between rounds, not continuously.** A commit made while a round runs is caught at promotion for the stage that owns the artifact (#13), and at the next round for everything else.
 - **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. On GitHub, branch protection on the base branch (PRs required) limits who can land such commits; verifying the orchestrator's identity (signed or bot-authored commits) isn't built.
 - **Reviews are polled, not pushed.** The engine reads PRs when a command starts and between rounds; a review arriving later is acted on by the next `run`, `approve`, `rerun` or `pr review`. There's no webhook listener.
@@ -596,8 +637,8 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs (fallbacks included), the policy guard, and the entry and exit gates; checks fallback and rollback settings |
 | `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
-| `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place |
-| `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, SAFE_STOP |
+| `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place, and shell commands that can be killed with what they started |
+| `orchestrator/state.py` | The SQLite store: node states, lineage, audit events, metrics, agent spend, stopping a run, SAFE_STOP |
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |

@@ -1,20 +1,53 @@
 import json
 import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 import yaml
 
 from .engine import StageSpec
+from .workspace import run_shell
 
-DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([mhdw])\s*$")
-DURATION_UNITS = {"m": 60, "h": 3600, "d": 86400, "w": 604800}
+# workflow.limits defaults: no cost limit; an agent attempt may take 30 minutes and
+# a shell check 10, so a hung agent or test can't hang the run.
+LIMIT_DEFAULTS = {"max_cost_usd": None, "stage_timeout": "30m", "check_timeout": "10m"}
+
+
+def positive_number(value, where: str) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{where} must be a positive number of dollars, not {value!r}")
+    return float(value)
+
+
+def load_limits(raw: dict) -> dict:
+    """The workflow's `limits:`, validated: {max_cost_usd, stage_timeout, check_timeout}.
+
+    workflow:
+      limits:
+        max_cost_usd: 25      # all agent calls in a run; none by default
+        stage_timeout: 30m    # each agent attempt, unless the stage sets timeout
+        check_timeout: 10m    # each exit-gate shell_check, unless the gate sets timeout
+    """
+    cfg = (raw.get("workflow") or {}).get("limits") or {}
+    unknown = sorted(set(cfg) - set(LIMIT_DEFAULTS))
+    if unknown:
+        raise ValueError(f"workflow.limits: unknown settings {unknown}; use {list(LIMIT_DEFAULTS)}")
+    merged = {**LIMIT_DEFAULTS, **cfg}
+    return {
+        "max_cost_usd": positive_number(merged["max_cost_usd"], "workflow.limits.max_cost_usd"),
+        "stage_timeout": parse_duration(merged["stage_timeout"], "workflow.limits.stage_timeout"),
+        "check_timeout": parse_duration(merged["check_timeout"], "workflow.limits.check_timeout"),
+    }
+
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*$")
+DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
 def parse_duration(value, where: str) -> Optional[float]:
-    """'90m', '12h', '3d', '1w' -> seconds."""
+    """'45s', '90m', '12h', '3d', '1w' -> seconds."""
     if value is None:
         return None
     match = DURATION_RE.match(str(value))
@@ -25,7 +58,7 @@ def parse_duration(value, where: str) -> Optional[float]:
 
 # Checks on an artifact's text, shared by exit gates and entry gates.
 TEXT_CHECKS = ("min_length", "must_contain", "must_match", "must_not_match", "json_fields")
-EXIT_GATE_KEYS = TEXT_CHECKS + ("required_files", "shell_check", "shell_check_forbid")
+EXIT_GATE_KEYS = TEXT_CHECKS + ("required_files", "shell_check", "shell_check_forbid", "timeout")
 ENTRY_CHECK_KEYS = TEXT_CHECKS + ("required_files",)
 AGENT_KEYS = ("role", "prompt_template", "allowed_tools", "model")
 
@@ -90,6 +123,7 @@ def load_workflow_from_yaml(
 ) -> tuple[List[StageSpec], Dict[str, dict], Callable[[str, str], tuple[bool, str]]]:
     """Parses a declarative YAML workflow into StageSpecs, agent configs, and a policy guard."""
     raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    limits = load_limits(raw)
 
     # 1. Compile global policy guardrails from YAML
     block_rules = raw.get("workflow", {}).get("global_policies", {}).get("block_patterns", [])
@@ -130,6 +164,9 @@ def load_workflow_from_yaml(
         human_keys = [k for k in ("assignees", "due_in", "escalate_to", "brief") if k in item]
         if executor == "agent" and human_keys:
             raise ValueError(f"Stage '{nid}': {human_keys} only apply to executor: human")
+        agent_only = [k for k in ("timeout", "max_cost_usd") if k in item]
+        if executor == "human" and agent_only:
+            raise ValueError(f"Stage '{nid}': {agent_only} apply to agent stages; a person's stage has due_in")
         if executor == "human" and item.get("requires_hitl"):
             raise ValueError(f"Stage '{nid}': a human stage is approved by reviewing its PR; drop requires_hitl")
         gate_cfg = item.get("exit_gate", {})
@@ -147,7 +184,9 @@ def load_workflow_from_yaml(
                 f"so it couldn't open its upstream files"
             )
 
-        def make_exit_gate(cfg: dict, file_rel: Optional[str]):
+        check_timeout = parse_duration(gate_cfg.get("timeout"), f"Stage '{nid}' exit_gate.timeout") or limits["check_timeout"]
+
+        def make_exit_gate(cfg: dict, file_rel: Optional[str], check_timeout: float = check_timeout):
             def _gate(node_id: str, output: str, staging_dir: Path) -> tuple[bool, str]:
                 problem = check_text(cfg, output)
                 if problem:
@@ -175,14 +214,15 @@ def load_workflow_from_yaml(
                         # The orchestrator's own interpreter, so checks don't depend on PATH.
                         python=shlex.quote(sys.executable),
                     )
-                    proc = subprocess.run(
-                        cmd, shell=True, cwd=staging_dir, capture_output=True, text=True
-                    )
-                    if proc.returncode != 0:
-                        return False, f"Shell check failed: {proc.stderr.strip() or proc.stdout.strip()}"
+                    status, out, err = run_shell(cmd, staging_dir, check_timeout)
+                    if status is None:
+                        tail = (err.strip() or out.strip()).splitlines()[-1:] or [""]
+                        return False, f"Shell check timed out after {check_timeout:.0f}s and was killed (last output: {tail[0][:200]})"
+                    if status != 0:
+                        return False, f"Shell check failed: {err.strip() or out.strip()}"
                     # A zero exit isn't always a clean pass (e.g. unittest exits 0 with
                     # "OK (expected failures=1)"), so output can be checked too.
-                    check_output = f"{proc.stdout}\n{proc.stderr}"
+                    check_output = f"{out}\n{err}"
                     for pattern in cfg.get("shell_check_forbid", []):
                         hit = re.search(pattern, check_output, re.MULTILINE)
                         if hit:
@@ -215,6 +255,10 @@ def load_workflow_from_yaml(
                 max_retries=item.get("max_retries", 2),
                 exit_gate=make_exit_gate(gate_cfg, artifact_file) if gate_cfg else None,
                 fallback_retries=fallback_retries,
+                timeout=None if executor == "human" else (
+                    parse_duration(item.get("timeout"), f"Stage '{nid}' timeout") or limits["stage_timeout"]
+                ),
+                max_cost_usd=positive_number(item.get("max_cost_usd"), f"Stage '{nid}' max_cost_usd"),
                 rollback_to=rollback["to"],
                 rollback_command=rollback["command"],
                 rollback_timeout=rollback["timeout"],

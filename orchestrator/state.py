@@ -92,7 +92,8 @@ class StateStore:
                     run_id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
                     halted INTEGER DEFAULT 0,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    halt_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS node_states (
                     run_id TEXT,
@@ -169,6 +170,10 @@ class StateStore:
             for column in ("commit_sha", "author"):
                 if column not in have:
                     self.conn.execute(f"ALTER TABLE decision_lineage ADD COLUMN {column} TEXT")
+            # Databases created before a single run could be stopped.
+            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(runs)")}
+            if "halt_reason" not in have:
+                self.conn.execute("ALTER TABLE runs ADD COLUMN halt_reason TEXT")
             # Databases created before rollback to the last good version.
             have = {r["name"] for r in self.conn.execute("PRAGMA table_info(node_states)")}
             for column in ("accepted_input_hash", "accepted_output_hash", "good_commit"):
@@ -345,6 +350,52 @@ class StateStore:
                 ),
             )
 
+    def run_exists(self, run_id: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is not None
+
+    def set_halted(self, run_id: str, halted: bool, reason: Optional[str] = None):
+        """Stops (or resumes) one run. A running engine sees it within seconds."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE runs SET halted = ?, halt_reason = ? WHERE run_id = ?",
+                (1 if halted else 0, reason if halted else None, run_id),
+            )
+
+    def halt_reason(self, run_id: str) -> Optional[str]:
+        """Why the run is stopped: the run's own stop, a usage-limit pause, or the global SAFE_STOP file."""
+        row = self.conn.execute("SELECT halted, halt_reason FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if self.usage_pause(run_id):
+            return f"paused: {row['halt_reason']}"
+        if row and row["halted"]:
+            return f"run stopped: {row['halt_reason'] or 'no reason given'}"
+        if Path(".orchestrator/SAFE_STOP").exists():
+            return "global SAFE_STOP is on"
+        return None
+
+    def usage_pause(self, run_id: str) -> Optional[str]:
+        """The halt reason if the engine paused the run for a usage limit (not a person's stop)."""
+        row = self.conn.execute("SELECT halted, halt_reason FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        reason = row and row["halted"] and row["halt_reason"]
+        return reason if reason and reason.startswith("usage limit reached") else None
+
+    def agent_spend(self, run_id: str, node_id: Optional[str] = None) -> float:
+        """Estimated dollars reported by agent calls in the run (or one stage of it).
+
+        This is Claude Code's API-equivalent figure (tokens x list price). On a
+        subscription plan it isn't billed: it measures how much work the agents did.
+        """
+        query = "SELECT metadata FROM audit_events WHERE run_id = ? AND event_type = 'AGENT_CALL'"
+        params: list = [run_id]
+        if node_id:
+            query += " AND node_id = ?"
+            params.append(node_id)
+        total = 0.0
+        for row in self.conn.execute(query, params):
+            cost = json.loads(row["metadata"] or "{}").get("cost_usd")
+            if isinstance(cost, (int, float)):
+                total += cost
+        return total
+
     def is_safe_stopped(self, run_id: str) -> bool:
         if Path(".orchestrator/SAFE_STOP").exists():
             return True
@@ -386,6 +437,11 @@ class StateStore:
             if recovery_durations
             else 0.0,
             "end_to_end_latency_seconds": round(e2e_latency, 2),
+            "agent_calls": sum(1 for e in events if e["event_type"] == "AGENT_CALL"),
+            "agent_timeouts": sum(1 for e in events if e["event_type"] == "AGENT_TIMEOUT"),
+            "usage_limit_pauses": sum(1 for e in events if e["event_type"] == "USAGE_LIMIT_REACHED"),
+            # API-equivalent estimate from Claude Code, not a bill on a subscription plan.
+            "agent_cost_usd_est": round(self.agent_spend(run_id), 4),
         }
 
 

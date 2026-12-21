@@ -9,6 +9,12 @@ workflow:
         reason: "Hardcoded API secret key detected"
       - pattern: 'rm\s+-rf\s+/'
         reason: "Destructive filesystem command detected"
+  # A full live pass costs about $3-4; the cap stops a runaway run well before
+  # it gets expensive. Timeouts keep a hung agent or test from hanging the run.
+  limits:
+    max_cost_usd: 15     # API-equivalent dollars, as Claude Code estimates them
+    stage_timeout: 30m   # each agent attempt
+    check_timeout: 10m   # each exit-gate shell_check
   # Stages with `review: pr` are delivered as pull requests: approval merges them,
   # "changes requested" sends the review back to the agent as feedback.
   review:
@@ -62,6 +68,7 @@ stages:
     # Code goes through review like a developer's: a PR, merged on approval.
     review: pr
     max_retries: 2
+    max_cost_usd: 6      # all attempts of one run of this stage, the fallback's included
     # After 3 failed attempts: 2 more with a different model and role, through the
     # same guard and gates.
     fallback:
