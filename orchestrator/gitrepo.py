@@ -5,6 +5,7 @@ commit that touches an artifact is a developer's change (a merged PR, a hand
 fix): the engine records it, with its author, as an external change.
 """
 import io
+import os
 import re
 import shutil
 import subprocess
@@ -68,8 +69,14 @@ class RunRepo:
         self.root = Path(root)
         # Set by the engine: returns the audit chain head to anchor in each commit.
         self.audit_anchor: Optional[Callable[[], Optional[str]]] = None
+        # (name, email) the orchestrator commits as; a GitHub App sets its bot's.
+        self.identity: Callable[[], Tuple[str, str]] = lambda: (ORCHESTRATOR_NAME, ORCHESTRATOR_EMAIL)
 
-    def _git(self, *args: str, input_text: Optional[str] = None, cwd: Optional[Path] = None) -> str:
+    def _git(
+        self, *args: str, input_text: Optional[str] = None, cwd: Optional[Path] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Runs git. env adds variables (credentials go there, never in args: args appear in errors)."""
         proc = subprocess.run(
             # The orchestrator's own commits must not depend on the user's git
             # config: no signing prompts, no hooks.
@@ -78,6 +85,7 @@ class RunRepo:
             input=input_text,
             capture_output=True,
             text=True,
+            env={**os.environ, **env} if env else None,
         )
         if proc.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -166,9 +174,14 @@ class RunRepo:
                     anchors.append((sha, int(seq), digest))
         return anchors
 
-    @staticmethod
-    def _identity() -> List[str]:
-        return ["-c", f"user.name={ORCHESTRATOR_NAME}", "-c", f"user.email={ORCHESTRATOR_EMAIL}"]
+    def _identity(self) -> List[str]:
+        name, email = self.identity()
+        return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
+
+    def author(self) -> str:
+        """'name <email>' of the orchestrator's commits."""
+        name, email = self.identity()
+        return f"{name} <{email}>"
 
     def _commit(
         self, message: str, run_id: str, stage: str, extra: List[str], cwd: Optional[Path] = None

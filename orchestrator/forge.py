@@ -10,14 +10,16 @@ Two forges implement the same interface:
 - GitHubForge uses the `gh` CLI against the workspace's git remote.
 """
 import json
+import os
 import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Protocol
+from typing import Dict, List, Optional, Protocol
 
+from .github_app import GitHubAppAuth
 from .gitrepo import GitError, RunRepo
 
 APPROVED = "APPROVED"
@@ -363,13 +365,27 @@ class GitHubForge:
 
     name = "github"
 
-    def __init__(self, repo: RunRepo, remote: str = "origin"):
+    def __init__(self, repo: RunRepo, remote: str = "origin", app: Optional["GitHubAppAuth"] = None):
         self.repo = repo
         self.remote = remote
+        # With a GitHub App, PRs, comments, statuses, pushes and commits are the app's
+        # bot's; without one, they're whoever `gh` and git are signed in as.
+        self.app = app
+        if app is not None:
+            repo.identity = app.identity
+
+    def _env(self) -> Optional[Dict[str, str]]:
+        return self.app.env() if self.app else None
+
+    def _net(self, *args: str) -> str:
+        """A git command that talks to the remote (fetch, push), with the app's token if set."""
+        return self.repo._git(*args, env=self._env())
 
     def _gh(self, *args: str, input_text: Optional[str] = None) -> str:
+        env = self._env()
         proc = subprocess.run(
-            ["gh", *args], cwd=self.repo.root, input=input_text, capture_output=True, text=True
+            ["gh", *args], cwd=self.repo.root, input=input_text, capture_output=True, text=True,
+            env={**os.environ, **env} if env else None,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"gh {' '.join(args[:3])} failed: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -383,7 +399,7 @@ class GitHubForge:
         SHAs already recorded in lineage stay valid.
         """
         try:
-            self.repo._git("fetch", "-q", self.remote, base)
+            self._net("fetch", "-q", self.remote, base)
         except GitError:
             return  # the remote has no base branch yet; publish_base creates it
         remote = f"{self.remote}/{base}"
@@ -408,20 +424,20 @@ class GitHubForge:
 
     def publish_base(self, base: str) -> None:
         try:
-            self.repo._git("push", "-q", self.remote, base)
+            self._net("push", "-q", self.remote, base)
         except GitError:
             # Someone pushed since we last pulled: join their work, then try once more.
             self.sync_base(base)
-            self.repo._git("push", "-q", self.remote, base)
+            self._net("push", "-q", self.remote, base)
 
     def fetch_branch(self, branch: str) -> None:
         try:
-            self.repo._git("fetch", "-q", self.remote, f"+{branch}:{branch}")
+            self._net("fetch", "-q", self.remote, f"+{branch}:{branch}")
         except GitError:
             pass  # not pushed yet
 
     def push_branch(self, branch: str, new: bool = False) -> None:
-        self.repo._git("push", "-q", "-u", *(["--force"] if new else []), self.remote, branch)
+        self._net("push", "-q", "-u", *(["--force"] if new else []), self.remote, branch)
 
     def open_pr(self, branch: str, base: str, title: str, body: str) -> PRRef:
         url = self._gh(
@@ -528,5 +544,9 @@ def make_forge(config: dict, conn: sqlite3.Connection, workspace_dir: Path, run_
     if kind == "local":
         return LocalForge(conn, repo, run_id)
     if kind == "github":
-        return GitHubForge(repo, config.get("remote", "origin"))
+        remote = config.get("remote", "origin")
+        app = None
+        if config.get("github_app"):
+            app = GitHubAppAuth(config["github_app"], lambda: repo._git("remote", "get-url", remote).strip())
+        return GitHubForge(repo, remote, app)
     raise ValueError(f"Unknown forge '{kind}' (expected 'local' or 'github')")

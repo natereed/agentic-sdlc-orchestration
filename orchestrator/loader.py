@@ -7,6 +7,7 @@ from typing import Callable, Dict, List, Optional
 import yaml
 
 from .engine import StageSpec
+from .github_app import validate_app_config
 from .governance import People, parse_approval
 from .workspace import run_shell
 
@@ -403,6 +404,9 @@ def load_review_config(yaml_path: str) -> dict:
         remote: origin      # github only: the workspace's remote
         max_rounds: 3       # change requests per PR before the stage fails
         blocked_issues: true  # open an issue when an agent replies STAGE-BLOCKED
+        github_app:         # github only: act as a GitHub App (see orchestrator.github_app)
+          app_id: 123456
+          private_key: ~/.config/sdlc-orchestrator/app.pem
     """
     raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
     config = {**REVIEW_DEFAULTS, **(raw.get("workflow", {}).get("review") or {})}
@@ -412,4 +416,8 @@ def load_review_config(yaml_path: str) -> dict:
         raise ValueError("workflow.review.max_rounds must be a positive integer")
     if not isinstance(config["blocked_issues"], bool):
         raise ValueError("workflow.review.blocked_issues must be true or false")
+    if config.get("github_app") is not None:
+        if config["forge"] != "github":
+            raise ValueError("workflow.review.github_app needs forge: github")
+        config["github_app"] = validate_app_config(config["github_app"])
     return config

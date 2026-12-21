@@ -77,6 +77,7 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_external.py` | Developer commits recorded with their authors, uncommitted edits stop the run, a commit during a stage (#12, #13) |
 | `check_pr.py` | Stages delivered as PRs on the local forge: reviews, fixups, rounds, conflicts, merges by people (#14) |
 | `check_github.py` | The GitHub forge's git plumbing against a local bare remote, with a stand-in `gh` |
+| `check_github_app.py` | Acting as a GitHub App against a stand-in API that verifies the JWTs: tokens, renewal, the bot identity, handing the token to `gh` and `git` without exposing it, config errors |
 | `check_human.py` | Stages done by people and blocked-stage issues (#3, #15) |
 | `check_failure.py` | Entry gates, fallback agents and rollback to the last good version (#2, #3a) |
 | `check_limits.py` | Timeouts, stage and run budgets, stopping one run, the live executor's budget flag and cleanup (#9, #10) |
@@ -536,6 +537,10 @@ workflow:
     remote: origin                  # github only
     max_rounds: 3                   # change requests per PR before the stage fails
     blocked_issues: true            # a STAGE-BLOCKED agent opens an issue asking for help
+    github_app:                     # github only: act as a GitHub App's bot (see below)
+      app_id: 123456                # or client_id: Iv23li...
+      private_key: ~/.config/sdlc-orchestrator/app.pem   # outside any repository
+      installation_id: 7654321      # optional: looked up from the repository
   people:                           # who may approve gated stages (#16)
     ana: {roles: [architect], emails: [ana@example.com], github: ana-gh}
 
@@ -599,7 +604,29 @@ Loading checks:
 
 **GitHub forge.** Add the remote to the run workspace before its first run (`git -C .orchestrator/workspace/<run-id> init -b main && git -C ... remote add origin <url>`), and authenticate `gh`. The engine pulls the base branch before each round, pushes its own commits, pushes PR branches, posts the exit gate as the `orchestrator/exit-gate` commit status, and merges with a merge commit (so branch protection rules apply). If the local and remote base branches both moved, it joins them with a merge commit rather than rebasing, so recorded SHAs stay valid.
 
-Run the orchestrator's `gh` as its own account (a bot user or GitHub App token), not a reviewer's. GitHub doesn't let a PR's author approve it or request changes on it, so if the orchestrator opens PRs as you, you can only comment, push fixups, or merge or close the PR yourself.
+Run the orchestrator as its own identity, not a reviewer's. GitHub doesn't let a PR's author approve it or request changes on it, so if the orchestrator opens PRs as you, you can only comment, push fixups, or merge or close the PR yourself. The way to do that without another GitHub account is a GitHub App.
+
+**Acting as a GitHub App.** With `review.github_app`, PRs, comments, issues, commit statuses, pushes and the orchestrator's commits are all by the app's bot, `<app-slug>[bot]`, and you review its PRs like anyone else's. To set it up:
+
+1. **Create the app**: Settings → Developer settings → GitHub Apps → New GitHub App (under your account or an organization). A homepage URL is required but can be anything; turn off the webhook. Repository permissions:
+
+   | Permission | Access | For |
+   |---|---|---|
+   | Contents | Read and write | pushing the base branch and PR branches |
+   | Pull requests | Read and write | opening, commenting on, merging and closing PRs |
+   | Issues | Read and write | assignments and blocked-stage issues |
+   | Commit statuses | Read and write | the `orchestrator/exit-gate` status |
+   | Metadata | Read-only | (required) |
+
+2. **Generate a private key** on the app's page, and keep the `.pem` file outside any repository (`*.pem` is git-ignored here as a backstop). Note the App ID.
+3. **Install the app** on the repositories the runs push to (Install App → only select repositories).
+4. **Configure** `review.github_app` as above, or point `ORCHESTRATOR_GITHUB_APP_KEY` at the key file instead of naming it in the YAML.
+
+How it works:
+- **Tokens.** The orchestrator signs a 9-minute JWT with the key (`openssl`, so no extra Python packages), finds the app's installation on the workspace's remote repository, and exchanges the JWT for an installation token limited to that one repository. Tokens last an hour and are renewed five minutes before they expire. Nothing is fetched until the forge first talks to GitHub, so `status` and local commands don't need the network.
+- **Handing the token over.** `gh` gets it as `GH_TOKEN` (`GH_ENTERPRISE_TOKEN` and `GH_HOST` on GitHub Enterprise). `git fetch` and `git push` get an `Authorization` header through `GIT_CONFIG_*` environment variables, with ssh remotes rewritten to https and personal credential helpers turned off. The token is never in a command line, so it can't leak into error messages, `last_error` or the audit log.
+- **Commits.** The orchestrator's commits are authored by `<app-slug>[bot] <<bot-id>+<app-slug>[bot]@users.noreply.github.com>`, so GitHub shows them under the bot, and lineage names the bot as their author. The `Orchestrator-Stage` trailer, not the author, is still what marks them as the orchestrator's.
+- **Approvals.** List the bot in `workflow.people` with no roles if you like: it can then never approve a gate (#16).
 
 **Exit gate options**, checked in this order. The first failure becomes the retry feedback.
 
@@ -740,7 +767,8 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **Developer changes are checked between rounds, not continuously.** A commit made while a round runs is caught at promotion for the stage that owns the artifact (#13), and at the next round for everything else.
 - **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. On GitHub, branch protection on the base branch (PRs required) limits who can land such commits; verifying the orchestrator's identity (signed or bot-authored commits) isn't built.
 - **Reviews are polled, not pushed.** The engine reads PRs when a command starts and between rounds; a review arriving later is acted on by the next `run`, `approve`, `rerun` or `pr review`. There's no webhook listener.
-- **The GitHub forge is tested against GitHub with one account.** A run against a private GitHub repository opened, closed and merged real PRs: commit statuses, review and inline-comment parsing, a reviewer's fixup, a merge by a person, a closed PR, a direct push to `main`, and reopening a PR on a reused branch all worked. Approve and request-changes reviews weren't possible there (GitHub refuses them from the PR's author), so those paths are tested against a stand-in `gh` only, as are conflicts and refused merges.
+- **The GitHub forge is tested against GitHub with one account.** A run against a private GitHub repository opened, closed and merged real PRs: commit statuses, review and inline-comment parsing, a reviewer's fixup, a merge by a person, a closed PR, a direct push to `main`, and reopening a PR on a reused branch all worked. Approve and request-changes reviews weren't possible there (GitHub refuses them from the PR's author). Acting as a GitHub App removed that: a second run, on another private repository, had the app's bot push the run's commits, open the implementation PR and post its exit-gate status; a person requested changes, the agent pushed a revision, the person approved, and the bot merged. Every commit and the PR were the bot's, the reviews were the person's, and the audit log verified against the anchors in the pushed commits. Conflicts and refused merges are still tested against a stand-in `gh` only, and the GitHub merge commit itself carries no audit anchor (GitHub writes it).
+- **One identity for every agent.** With a GitHub App, all stages act as the same bot; telling the requirements agent from the QA agent on GitHub would take one app per role.
 - **People's paths on GitHub, partly.** Assignment, escalation, failing and passing checks, a person merging, and a blocked issue closing itself ran against GitHub. Closing an assignment, adopting a PR the person opened, and requested changes on a human stage are tested on the local forge only.
 - **A human stage's PR can touch other artifacts.** The person's branch is checked for the stage's own artifact, but if it also changes another stage's files, those changes merge too. They're recorded as that stage's external changes (#12) and re-run what depends on them, rather than being refused.
 - **`request.md` is committed by the orchestrator** when the CLI saves it; who saved it is recorded in `REQUEST_COMMITTED` (`--requested-by`). A hand edit picked up by a later command is committed without a name, which makes `separate_from: [requester]` refuse everyone until the request is saved again with one.
@@ -770,6 +798,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `orchestrator/loader.py` | Turns workflow YAML into `StageSpec`s, the agent configs (fallbacks included), the policy guard, and the entry and exit gates; checks fallback and rollback settings |
 | `orchestrator/gitrepo.py` | The run workspace's git history: orchestrator commits, uncommitted-change checks, developers' commits with authors and PR numbers, and PR branches (commits via temporary worktrees, export, merge) |
 | `orchestrator/forge.py` | Where stage PRs and issues live: the `Forge` interface, the local forge (state DB) and the GitHub forge (`gh`) |
+| `orchestrator/github_app.py` | Acting as a GitHub App: JWTs, installation tokens, the bot's identity, and the environment that hands the token to `gh` and `git` |
 | `orchestrator/workspace.py` | Staging, canonical text of a folder's output, copying, read-only snapshots, swapping folders into place, and shell commands that can be killed with what they started |
 | `orchestrator/state.py` | The SQLite store: node states, lineage, the hash-chained audit log and its verification, metrics, agent spend, stopping a run, SAFE_STOP |
 | `tests/` | Check scripts and `run_all.py` (see [Tests](#tests)) |

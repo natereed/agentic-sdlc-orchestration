@@ -8,3 +8,6 @@ __pycache__/
 
 # Orchestrator runtime state: SQLite state DBs, run workspaces, staging folders
 .orchestrator/
+
+# Secrets: GitHub App private keys and the like
+*.pem

@@ -211,6 +211,9 @@ class OrchestrationEngine:
         # Every accepted output is a commit; other commits are developers' changes.
         self.repo = RunRepo(self.workspace_dir)
         self.forge = forge
+        if forge is not None and getattr(forge, "repo", None) is not None:
+            # Commit as the forge's identity (a GitHub App's bot), like its PRs.
+            self.repo.identity = forge.repo.identity
         self.max_review_rounds = max_review_rounds
         # With a forge, a STAGE-BLOCKED reply opens an issue asking a person for help.
         self.blocked_issues = blocked_issues
@@ -502,7 +505,9 @@ class OrchestrationEngine:
         if artifacts is None:
             artifacts = self.load_artifacts()
         self.store.create_run(run_id, list(self.stages.keys()))
-        fresh = not (self.workspace_dir / ".git").exists()
+        # No commits yet (with .git present, head() is this repo's, not an enclosing one's;
+        # a GitHub workspace is git-init'ed by hand before its first run).
+        fresh = not (self.workspace_dir / ".git").exists() or self.repo.head() is None
         # Each orchestrator commit records the audit chain's head (Orchestrator-Audit).
         anchor = functools.partial(self.store.chain_head, run_id)
         for repo in {id(r): r for r in (self.repo, getattr(self.forge, "repo", None)) if r}.values():
@@ -882,7 +887,7 @@ class OrchestrationEngine:
                     artifact_path=spec.artifact_ref,
                     rationale=rationale,
                     commit_sha=commit_sha,
-                    author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
+                    author=self.repo.author(),
                 )
                 event = "HITL_CHECKPOINT_PAUSED" if spec.requires_hitl else "NODE_COMPLETED"
                 self.store.emit_event(
@@ -1238,7 +1243,7 @@ class OrchestrationEngine:
                     run_id=run_id, node_id=n, attempt=0, prompt_hash="rollback", upstream_hashes={},
                     artifact_path=self.stages[n].artifact_ref,
                     rationale=f"Rolled back to {good[:10]}: {nid} failed every attempt ({error[:300]})",
-                    commit_sha=head, author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
+                    commit_sha=head, author=self.repo.author(),
                 )
             if n == nid:
                 r.last_error = f"Rolled back to its last good version ({good[:10]}) after every attempt failed: {error}"
@@ -1388,7 +1393,7 @@ class OrchestrationEngine:
             self.store.log_lineage(
                 run_id=run_id, node_id=nid, attempt=attempt, prompt_hash=rec.input_hash,
                 upstream_hashes=upstream_hashes, artifact_path=spec.artifact_ref, rationale=rationale,
-                commit_sha=rec.checkpoint_ref, author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
+                commit_sha=rec.checkpoint_ref, author=self.repo.author(),
             )
             self.store.emit_event(run_id, "PR_SKIPPED", nid, metadata={"reason": "no changes from base"})
             self.store.emit_event(
@@ -1418,7 +1423,7 @@ class OrchestrationEngine:
         self.store.log_lineage(
             run_id=run_id, node_id=nid, attempt=attempt, prompt_hash=rec.input_hash,
             upstream_hashes=upstream_hashes, artifact_path=spec.artifact_ref, rationale=rationale,
-            commit_sha=head, author=f"{ORCHESTRATOR_NAME} <{ORCHESTRATOR_EMAIL}>",
+            commit_sha=head, author=self.repo.author(),
         )
         meta = {"number": pr.number, "url": pr.url, "head": head, "changed": changed}
         self.store.emit_event(run_id, event, nid, metadata=meta)
@@ -1664,8 +1669,10 @@ class OrchestrationEngine:
                 # (and records who for); anyone else's commit is its own author's.
                 saved_by = {m.get("commit"): m.get("by") for m in self.store.events_of(run_id, "REQUEST_COMMITTED")}
                 for commit, stage in self.repo.log("HEAD", [REQUEST_FILENAME]):
-                    if commit.author_email != ORCHESTRATOR_EMAIL:
+                    if not stage:  # no Orchestrator-Stage trailer: someone's own commit
                         add(commit.author_email, f"changed the run's request ({commit.sha[:10]})")
+                    elif stage not in (REQUEST_ID, "workspace"):
+                        continue  # e.g. a rollback: restores a version already accounted for
                     elif saved_by.get(commit.sha):
                         add(saved_by[commit.sha], "wrote or changed the run's request")
                     else:
