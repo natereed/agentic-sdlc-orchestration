@@ -1,0 +1,397 @@
+# The greenfield URL shortener (docs/plans/greenfield-urlshortener.md).
+#
+#   requirements -> architecture (approval) -> api_contract  \
+#                                           -> threat_model  -> implementation_core (PR)
+#   -> implementation_analytics (PR) -> testing (PR)  \
+#                                    -> documentation  -> release_readiness (approval)
+#
+# implementation_core, implementation_analytics and testing build on one service/
+# folder in turn (extends). Every code stage's gate runs the Maven build itself;
+# nothing is accepted on an agent's word.
+#
+# Request: workflows/requests/urlshortener-greenfield.md. Run against a GitHub
+# repository with the app installed (see README, "Acting as a GitHub App").
+workflow:
+  name: urlshortener-greenfield
+  version: "1.0"
+  global_policies:
+    block_patterns:
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS access key detected"
+      - pattern: 'sk-[a-zA-Z0-9]{20,}'
+        reason: "Hardcoded API secret key detected"
+      - pattern: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+        reason: "Private key in the output"
+      - pattern: 'gh[pousr]_[A-Za-z0-9]{30,}'
+        reason: "GitHub token in the output"
+      - pattern: 'rm\s+-rf\s+/'
+        reason: "Destructive filesystem command detected"
+  limits:
+    max_cost_usd: 35     # API-equivalent dollars for the whole run
+    stage_timeout: 45m   # each agent attempt: the code stages build and test as they go
+    check_timeout: 15m   # each gate command: Maven with Testcontainers
+  # One person plays every role in this run, so each gate needs one approver and
+  # keeps only the author separation (whoever committed to the output can't
+  # approve it). With more reviewers, restore min_approvers: 2 on the release and
+  # separate_from: [implementation_core, implementation_analytics] on testing.
+  # People are matched by GitHub login (PR reviews) or by --approver for
+  # `cli.py approve`: pass --approver natereed, or add your email under emails.
+  people:
+    nate:
+      roles: [product-owner, architect, engineer, qa, release-manager]
+      github: natereed
+    codemonkey-bot:            # the app's bot: listed with no roles, so it can never approve
+      roles: []
+      github: "codemonkeynlfqarthvqqlyhs[bot]"
+  review:
+    forge: github
+    remote: origin
+    max_rounds: 3
+    github_app:
+      app_id: 6333631
+      # Outside any repository; ORCHESTRATOR_GITHUB_APP_KEY overrides this path.
+      private_key: ~/.config/sdlc-orchestrator/app.pem
+
+stages:
+  - id: requirements
+    artifact: requirements.md
+    max_retries: 1
+    agent:
+      role: "Product Requirements Analyst"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Turn the request in request.md into an engineering requirements document.
+
+        - Functional requirements as list items starting with their id: "- FR-1: ...".
+          One behaviour each, testable, with the expected HTTP status where it matters.
+        - Non-functional requirements the same way: "- NFR-1: ..." (security,
+          privacy, reliability, performance, operability).
+        - "## Constraints": the request's fixed technical decisions.
+        - "## Assumptions": what you assumed where the request is silent or vague,
+          including that links are public.
+        - "## Open questions": what a product owner should still decide. Don't
+          block on them; state the assumption you made for each.
+        - "## Out of scope".
+        Keep the request's decisions; don't reopen them. Never write TBD.
+    exit_gate:
+      min_length: 1500
+      must_match:
+        - '^\W*FR-1\b'
+        - '^\W*NFR-1\b'
+        - '^##\s+Constraints'
+        - '^##\s+Assumptions'
+        - '^##\s+Open questions'
+        - '^##\s+Out of scope'
+      must_not_match: ['\bTBD\b']
+
+  - id: architecture
+    dependencies: [requirements]
+    artifact: architecture.md
+    requires_hitl: true
+    approval:
+      roles: [architect]
+      separate_from: [author]
+    max_retries: 2
+    entry_gate:
+      requirements:
+        must_match: ['^\W*FR-1\b']
+        must_not_match: ['\bTBD\b']
+    agent:
+      role: "Principal Systems Architect"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Design the URL shortener from the requirements. Required sections:
+
+        - "## Components": the Spring Boot modules and packages and their
+          responsibilities (API, codes, links, redirects, analytics, security,
+          rate limiting, configuration).
+        - "## Data model": tables, columns, types, keys, constraints and indexes,
+          and the Flyway migrations that create them. Include the code sequence.
+        - "## Request flows": create, redirect and stats, step by step.
+        - "## Trade-offs": each key decision, the alternatives, and why. At least:
+          counter vs random codes, 302 vs 301, the in-memory click queue,
+          in-memory rate limits, soft delete.
+        - "## Failure modes": what happens when the database is slow or down, the
+          click queue fills, an instance crashes, a client retries a create.
+        - "## Scaling": why the single Postgres sequence limits multi-region
+          operation, and the options for a global counter (block leasing, a
+          coordination service, region bits plus a local counter) with their
+          costs. Not built now.
+        - "## Task breakdown": implementation tasks as "- T-1: ..." with their
+          dependencies ("depends on T-2"), in the order they should be built,
+          split between the core (links, codes, redirects, security,
+          persistence) and analytics (click capture, stats) stages.
+        Refer to requirements by id (FR-n, NFR-n).
+    exit_gate:
+      min_length: 3000
+      must_match:
+        - '^##\s+Components'
+        - '^##\s+Data model'
+        - '^##\s+Request flows'
+        - '^##\s+Trade-offs'
+        - '^##\s+Failure modes'
+        - '^##\s+Scaling'
+        - '^##\s+Task breakdown'
+        - '^\W*T-1\b'
+        - '\bFR-1\b'
+
+  # api_contract and threat_model run in parallel once the design is approved.
+  - id: api_contract
+    dependencies: [requirements, architecture]
+    artifact: openapi.yaml
+    max_retries: 2
+    agent:
+      role: "API Designer"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Write the service's OpenAPI 3.1 contract in YAML, from the requirements and
+        the architecture. Include every operation in the request (the redirect
+        `GET /{code}` too), request and response schemas with constraints
+        (patterns, lengths, formats), the API-key security scheme on /api/v1
+        operations, the Idempotency-Key header, and every error response each
+        operation can return (400, 401, 404, 409, 410, 429, as they apply) as
+        RFC 9457 problem details. Paths are absolute (no server URL prefix).
+    exit_gate:
+      must_match: ['^openapi:\s*["'']?3\.1']
+      # Every operation the request names is in the contract.
+      shell_check: >-
+        {python} {workflow_dir}/gates/openapi_coverage.py
+        {workflow_dir}/contracts/urlshortener-operations.yaml {artifact_full_path}
+
+  - id: threat_model
+    dependencies: [requirements, architecture]
+    artifact: threat-model.md
+    max_retries: 2
+    agent:
+      role: "Application Security Engineer"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Threat-model the design with STRIDE. For each threat: the component, the
+        attack, its likelihood and impact, and one or more mitigations. List
+        mitigations as items starting with their id ("- M-1: ..."), each stated so
+        a test can check it (e.g. "- M-3: a URL with user information is rejected
+        with 400"). Cover at least: open redirects and redirect loops, SSRF-style
+        URLs, alias squatting on reserved words, enumeration of codes and of other
+        keys' links, API key theft and storage, rate-limit bypass, click flooding,
+        log injection, and personal data (IP addresses).
+    exit_gate:
+      min_length: 2000
+      must_contain: [Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege]
+      must_match: ['^\W*M-1\b']
+
+  - id: implementation_core
+    dependencies: [requirements, architecture, api_contract, threat_model]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node implementation_core`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 12
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Build the core of the URL shortener as a Maven project in your working
+        folder (the folder is the project root: pom.xml, src/, compose.yaml,
+        Dockerfile). Follow the architecture's core tasks, the API contract and
+        the threat model's mitigations.
+
+        In this stage: creating links (counter codes and aliases, URL validation
+        and normalization, idempotency), the redirect, link details and soft
+        delete, API-key authentication and link ownership, rate limits, problem
+        details, Flyway migrations, Actuator health and Prometheus metrics, JSON
+        logs with request ids, compose.yaml and the Dockerfile. Not analytics:
+        no click capture and no stats endpoint (the next stage adds them), but
+        leave a seam for them.
+
+        Stack, fixed: Java 25, Spring Boot 4.x, Maven, Postgres 17 (compose),
+        Flyway, springdoc-openapi, spring-boot-starter-test and Testcontainers
+        (postgresql, junit-jupiter) as test dependencies. No H2.
+
+        Tests: unit tests for the encoder, validation and normalization; and
+        Testcontainers integration tests for the API. Include a test named
+        OpenApiExportTest that starts the app, fetches /v3/api-docs and writes it
+        to target/openapi.json: the gate compares that file with the contract.
+
+        Run `mvn -q -B verify` yourself and fix failures before you finish; the
+        gate runs it again. Secrets come from environment variables (compose.yaml
+        may set local development values).
+    exit_gate:
+      required_files: [pom.xml, compose.yaml, Dockerfile]
+      must_match: ['FlywayAutoConfiguration|flyway', 'V1__']
+      shell_check: >-
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/openapi_coverage.py
+        {inputs_dir}/api_contract/openapi.yaml target/openapi.json --exclude '/stats$'
+
+  - id: implementation_analytics
+    dependencies: [implementation_core, requirements, architecture, api_contract, threat_model]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: implementation_core
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node implementation_analytics`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 10
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the service as the core stage left it. Add
+        analytics, following the architecture's analytics tasks, the contract and
+        the threat model:
+
+        - Click capture: the redirect puts a click on a bounded in-memory queue
+          and never waits on it; a background writer inserts clicks in batches; a
+          full queue drops the click and counts the drop in a metric; shutdown
+          drains the queue.
+        - Unique visitors from a salted hash of IP and user agent (salt from
+          configuration); never store raw IPs; store only the referrer's host.
+        - `GET /api/v1/links/{code}/stats` as in the contract, for the owning key
+          only.
+        - A new Flyway migration for the clicks table; don't edit earlier ones.
+
+        Keep the core's tests passing. Add unit tests for the queue and writer
+        and Testcontainers integration tests for the stats endpoint. Keep
+        OpenApiExportTest writing target/openapi.json.
+
+        Run `mvn -q -B verify` yourself and fix failures before you finish; the
+        gate runs it again.
+    exit_gate:
+      shell_check: >-
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/openapi_coverage.py
+        {inputs_dir}/api_contract/openapi.yaml target/openapi.json
+
+  # testing and documentation run in parallel once analytics is merged.
+  - id: testing
+    dependencies: [implementation_analytics, requirements, threat_model, api_contract]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: implementation_analytics
+    review: pr
+    approval:
+      roles: [qa]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node testing`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 8
+    agent:
+      role: "QA & Verification Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the finished service. Verify it; don't change
+        it. You may only add or change files under src/test/ and test-report.md:
+        the gate fails if anything else changes.
+
+        - Every functional requirement (FR-n) and every threat mitigation (M-n)
+          must be named by at least one test, in its display name or a comment
+          next to it (e.g. `// FR-3, M-2`). Add the tests that are missing.
+        - Add end-to-end Testcontainers tests for the main journeys (create,
+          redirect, expire, delete, stats), security tests for each mitigation
+          (other keys' links, reserved aliases, rejected URLs, rate limits), and
+          concurrency tests for code uniqueness and idempotent creates.
+        - Never use @Disabled, assumptions or empty tests to make the suite pass.
+          If you find a defect in the service, reply with STAGE-BLOCKED: followed
+          by the defect, where it is (file:line) and how to reproduce it, so it
+          goes back for a fix.
+        - Write test-report.md: what you tested, how each FR and M maps to tests,
+          and the results of `mvn -q -B verify`.
+    exit_gate:
+      required_files: [test-report.md]
+      must_not_match: ['@Disabled\b']
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/implementation_analytics .
+        --allow 'src/test/**' --allow 'test-report.md' &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/requirements/requirements.md
+        --pattern 'FR-\d+' --in . --glob 'src/test/**/*.java' --what 'functional requirements' &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/threat_model/threat-model.md
+        --pattern 'M-\d+' --in . --glob 'src/test/**/*.java' --what 'threat mitigations'
+
+  - id: documentation
+    dependencies: [implementation_analytics, api_contract]
+    artifact_dir: docs
+    include: ["**/*.md"]
+    max_retries: 2
+    agent:
+      role: "Technical Writer"
+      allowed_tools: ["Read", "Write", "Edit", "Glob", "Grep"]
+      prompt_template: |
+        Document the service from its code and the API contract, in your working
+        folder:
+
+        - README.md: what the service does, prerequisites, setup and running
+          (`docker compose up`), configuration (every property and environment
+          variable, with defaults), how API keys work, and every API operation
+          with an example request and response (curl).
+        - operations.md: health and readiness, metrics worth alerting on
+          (including dropped clicks), logs, backups and migrations, scaling
+          limits (the single counter, in-memory rate limits and click queue), and
+          a runbook for the failure modes in the architecture.
+        Describe what the code does, not what it was meant to do: check the code.
+    exit_gate:
+      required_files: [README.md, operations.md]
+      must_match:
+        - '^##\s+.*(Setup|Getting started|Running)'
+        - '^##\s+.*Configuration'
+        - 'docker compose up'
+        - '/api/v1/links'
+      # Every /api/v1 path in the contract is in the README ({{}} is a literal brace).
+      shell_check: >-
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/api_contract/openapi.yaml
+        --pattern '/api/v1/[A-Za-z0-9/_{{}}-]+' --in . --glob 'README.md' --what 'API paths'
+
+  - id: release_readiness
+    dependencies: [testing, documentation]
+    artifact: release.json
+    requires_hitl: true
+    approval:
+      roles: [release-manager]
+      separate_from: [author]
+    max_retries: 1
+    entry_gate:
+      testing:
+        required_files: [test-report.md]
+    agent:
+      role: "Release Governance Lead"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Decide whether the service is ready to release, from the test report,
+        the service and the documentation. Reply with a JSON object:
+        {"ready": true|false, "checklist": [{"item": ..., "status": "pass"|"fail",
+        "evidence": ...}], "risks": [...], "known_limitations": [...]}.
+        The checklist covers at least: build and tests, contract coverage,
+        requirement and mitigation traceability, secrets, configuration,
+        observability, documentation. Set ready to false if any item fails, and
+        say why. Known limitations (the single counter, in-memory rate limits and
+        click queue) don't fail the release; list them.
+    exit_gate:
+      must_match: ['"checklist"', '"known_limitations"']
+      json_fields:
+        ready: true

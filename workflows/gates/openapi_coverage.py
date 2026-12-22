@@ -82,7 +82,7 @@ def main(argv=None) -> int:
     missing = sorted(f"{m} {wanted[(m, p)]}" for m, p in wanted if (m, p) not in generated)
     extra = sorted(f"{m} {generated[(m, p)]}" for m, p in generated if (m, p) not in contract)
     if missing:
-        print(f"{len(missing)} of {len(wanted)} contract operations are missing from the service:", file=sys.stderr)
+        print(f"{len(missing)} of {len(wanted)} contract operations are missing from {Path(args.generated).name}:", file=sys.stderr)
         for line in missing:
             print(f"  - {line}", file=sys.stderr)
     if extra:
@@ -90,7 +90,7 @@ def main(argv=None) -> int:
               file=sys.stderr if args.strict else sys.stdout)
     if missing or (args.strict and extra):
         return 1
-    print(f"OK: the service implements all {len(wanted)} selected contract operations")
+    print(f"OK: {Path(args.generated).name} has all {len(wanted)} selected contract operations")
     return 0
 
 

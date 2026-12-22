@@ -1,0 +1,15 @@
+# The operations the URL shortener's contract must have (from the request).
+# The api_contract stage's exit gate checks its openapi.yaml against this with
+# gates/openapi_coverage.py. Path parameter names don't have to match.
+openapi: 3.1.0
+info: {title: URL shortener required operations, version: "1"}
+paths:
+  /api/v1/links:
+    post: {responses: {"201": {description: created}}}
+  /api/v1/links/{code}:
+    get: {responses: {"200": {description: the link}}}
+    delete: {responses: {"204": {description: deleted}}}
+  /api/v1/links/{code}/stats:
+    get: {responses: {"200": {description: statistics}}}
+  /{code}:
+    get: {responses: {"302": {description: redirect}}}

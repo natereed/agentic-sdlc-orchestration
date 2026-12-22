@@ -235,5 +235,45 @@ asyncio.run(eng.run("r"))
 err = store.get_node("r", "impl").last_error or ""
 check("R4 a requires check that hangs times out", "required check `sleep 5` failed (timed out after 1s)" in err, err)
 
+# ---------------------------------------------------------------------------
+# Q. quiet.py
+code, out = helper("quiet.py", "--tail", "3", "--", sys.executable, "-c",
+                   "import sys; [print(i) for i in range(10)]; sys.exit(4)")
+check("Q1 a failing command shows only its last lines, and its status", code == 4 and "7 earlier lines omitted" in out
+      and out.splitlines()[1:4] == ["7", "8", "9"] and "exited with status 4" in out, out)
+code, out = helper("quiet.py", "--", sys.executable, "-c", "print('lots of output')")
+check("Q2 a passing command is silent", code == 0 and out == "", out)
+code, out = helper("quiet.py", "--", "no-such-command-xyz")
+check("Q3 a missing command says so", code == 127 and "command not found" in out, out)
+
+# ---------------------------------------------------------------------------
+# W. workflows/urlshortener.yaml
+WF = ROOT / "workflows" / "urlshortener.yaml"
+stages, _, _ = load_workflow_from_yaml(str(WF), Path(tempfile.mkdtemp()))
+by = {s.node_id: s for s in stages}
+check("W1 the URL shortener workflow loads, with the service built in three steps",
+      [by[n].extends for n in ("implementation_core", "implementation_analytics", "testing")]
+      == [None, "implementation_core", "implementation_analytics"], [s.node_id for s in stages])
+ops = (ROOT / "workflows" / "contracts" / "urlshortener-operations.yaml").read_text()
+work = Path(tempfile.mkdtemp()) / "work"
+work.mkdir()
+check("W2 a contract with every required operation passes api_contract's gate",
+      by["api_contract"].exit_gate("api_contract", ops, work) == (True, "Passed"))
+ok, msg = by["api_contract"].exit_gate("api_contract", ops.replace("  /{code}:\n    get: {responses: {\"302\": {description: redirect}}}\n", ""), work)
+check("W2 one without the redirect fails it", not ok and "GET /{code}" in msg, msg)
+root = Path(tempfile.mkdtemp())
+(root / "inputs" / "api_contract").mkdir(parents=True)
+(root / "inputs" / "api_contract" / "openapi.yaml").write_text(ops)
+write(root / "work" / "operations.md", "ops\n")
+readme = "## Setup\ndocker compose up\n## Configuration\nPOST /api/v1/links\nGET /api/v1/links/{code}\n"
+write(root / "work" / "README.md", readme)
+bundle = "\n".join((root / "work" / f).read_text() for f in ("README.md", "operations.md"))
+ok, msg = by["documentation"].exit_gate("documentation", bundle, root / "work")
+check("W3 a README missing an API path fails documentation's gate, naming it",
+      not ok and "/api/v1/links/{code}/stats" in msg, msg)
+write(root / "work" / "README.md", readme + "GET /api/v1/links/{code}/stats\n")
+ok, msg = by["documentation"].exit_gate("documentation", bundle, root / "work")
+check("W3 with every path it passes", ok, msg)
+
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)

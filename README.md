@@ -85,7 +85,7 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_approvals.py` | Approval roles, approver counts and separation of duties, including the CLI (#16) |
 | `check_audit.py` | The hash chain and its git anchors against each kind of tampering, concurrent writers, old databases; the metrics and `audit`/`metrics` commands |
 | `check_extends.py` | `extends` lines: loading rules, each stage's own version, re-runs, developers' commits, rollback limits, a reviewed middle stage |
-| `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, and the gate helpers in `workflows/gates/` |
+| `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, the gate helpers in `workflows/gates/`, and `urlshortener.yaml`'s contract and documentation gates |
 
 ---
 
@@ -668,6 +668,7 @@ Placeholders in `shell_check`:
 |---|---|
 | `openapi_coverage.py CONTRACT GENERATED [--only RE] [--exclude RE] [--strict]` | Every operation in the agreed contract is in the spec the service generates. Path parameter names may differ; `--only`/`--exclude` check part of the API; `--strict` also fails on operations the contract lacks |
 | `trace_ids.py --ids FILE --pattern RE --in DIR [--glob G ...]` | Every id in FILE (e.g. `FR-\d+` in requirements, `M-\d+` in a threat model) is referenced in some file under DIR, such as the tests. `FR-1` isn't found inside `FR-10` |
+| `quiet.py [--tail N] -- CMD ...` | Runs CMD (e.g. `mvn -q -B verify`); on failure prints only its last N lines (default 80), so the retry feedback stays readable |
 | `unchanged_outside.py BASE WORK --allow G [--allow G ...]` | The stage changed only files matching the `--allow` globs, compared with BASE (e.g. a testing stage may add tests but not change the code under test) |
 
 For example, a testing stage that extends implementation:
@@ -845,5 +846,6 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
-| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage, id tracing, changes outside allowed files |
+| `workflows/urlshortener.yaml` | The greenfield URL shortener: Spring Boot and Postgres, built in three `extends` steps, on GitHub as the app's bot. Request in `workflows/requests/urlshortener-greenfield.md`; the operations its contract must have in `workflows/contracts/` |
+| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage, id tracing, changes outside allowed files, quiet build output |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |
