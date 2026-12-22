@@ -84,6 +84,8 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_usage.py` | Pausing on a usage limit, and cost labels (#9) |
 | `check_approvals.py` | Approval roles, approver counts and separation of duties, including the CLI (#16) |
 | `check_audit.py` | The hash chain and its git anchors against each kind of tampering, concurrent writers, old databases; the metrics and `audit`/`metrics` commands |
+| `check_extends.py` | `extends` lines: loading rules, each stage's own version, re-runs, developers' commits, rollback limits, a reviewed middle stage |
+| `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, and the gate helpers in `workflows/gates/` |
 
 ---
 
@@ -548,8 +550,12 @@ stages:
   - id: testing                     # "request" is reserved
     dependencies: [implementation]
     artifact_dir: qa                # or  artifact: some_file.md   (exactly one)
-    include: ["**/*"]               # folder stages: which files count (default **/*)
+    include: ["**/*", "!target/**"] # folder stages: which files count (default **/*); "!" leaves files out
     seed_from: [implementation]     # folder stages: read-only copies of these dependencies
+    # extends: implementation       # folder stages: take over that stage's folder and build on it (below)
+    requires:                       # outside conditions checked before the stage starts (below)
+      - check: "docker info"
+        message: "Docker isn't running: start it, then rerun this stage"
     requires_hitl: false
     review: pr                      # deliver as a pull request; review replaces requires_hitl
     approval:                       # who may approve the gate (requires_hitl, review: pr or human stages; #16)
@@ -592,6 +598,8 @@ stages:
 Loading checks:
 - every stage sets exactly one of `artifact` or `artifact_dir`, and `artifact_dir` is a subfolder of the run workspace;
 - `seed_from` is only used on folder stages, and lists only stages that are also dependencies;
+- no two stages write the same file or folder, or a folder inside another's, unless one `extends` the other; `extends` names a dependency with the same `artifact_dir` and `include`, at most one stage extends each, and a stage doesn't both extend and seed from the same stage;
+- `requires` is a list of items with a `check` command and optional `message` and `timeout`;
 - a stage with dependencies includes `Read` in a non-empty `allowed_tools`, since it couldn't open its inputs otherwise;
 - the DAG has no cycles or unknown dependencies;
 - `review` is `pr` or absent, and `workflow.review.forge` is `local` or `github`;
@@ -651,6 +659,37 @@ Placeholders in `shell_check`:
 | `{python}` | The orchestrator's interpreter, so the check doesn't depend on PATH |
 | `{artifact_dir}` | The staging folder |
 | `{artifact_full_path}` | For file stages, the candidate file written into the staging folder |
+| `{inputs_dir}` | The read-only copies of the stage's inputs, one folder per input: `{inputs_dir}/api_contract/openapi.yaml`, `{inputs_dir}/request/request.md` |
+| `{workflow_dir}` | The workflow file's folder, for helper scripts kept beside it |
+
+**Gate helpers** in `workflows/gates/`, for checks that compare a stage's output with its inputs. Each exits 0 on success, 1 with the problems on stderr (which becomes the retry feedback), and 2 on bad arguments.
+
+| Helper | Checks |
+|---|---|
+| `openapi_coverage.py CONTRACT GENERATED [--only RE] [--exclude RE] [--strict]` | Every operation in the agreed contract is in the spec the service generates. Path parameter names may differ; `--only`/`--exclude` check part of the API; `--strict` also fails on operations the contract lacks |
+| `trace_ids.py --ids FILE --pattern RE --in DIR [--glob G ...]` | Every id in FILE (e.g. `FR-\d+` in requirements, `M-\d+` in a threat model) is referenced in some file under DIR, such as the tests. `FR-1` isn't found inside `FR-10` |
+| `unchanged_outside.py BASE WORK --allow G [--allow G ...]` | The stage changed only files matching the `--allow` globs, compared with BASE (e.g. a testing stage may add tests but not change the code under test) |
+
+For example, a testing stage that extends implementation:
+
+```yaml
+exit_gate:
+  timeout: 15m
+  shell_check: >-
+    cd {artifact_dir} && mvn -q -B verify &&
+    {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/implementation {artifact_dir} --allow 'src/test/**' &&
+    {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/requirements/requirements.md
+      --pattern 'FR-\d+' --in {artifact_dir} --glob 'src/test/**/*.java' --what requirements
+```
+
+**`requires`** lists conditions outside the workflow that a stage needs, such as a running Docker daemon for Testcontainers. Each `check` runs in the run workspace (with `{python}` and `{workflow_dir}`) before the entry gate's input checks and before any agent is called; it has the gate's `timeout` (default `workflow.limits.check_timeout`). If one fails, the stage fails its entry gate (#3a) with the `message` and the command's last line of output, and no attempt is spent. Once it holds, `rerun --node STAGE`.
+
+**`extends`: stages that build on one folder in turn.** Normally each stage owns its file or folder. A stage that sets `extends: <stage>` takes over that stage's `artifact_dir` instead: it starts from the earlier stage's files and adds to them, so a service can be built in steps (core, then analytics, then tests), each with its own gate and PR. The earlier stage's output is then its own accepted commit, not the folder, so the later stage's work isn't seen as a change to it. Specifically:
+
+- The later stage starts from the earlier stage's version. If it runs again, it starts from its own version, unless the earlier stage has changed since, in which case it starts from the new version and redoes its work on top.
+- Stages that read an earlier stage of the line get that stage's version, not the folder.
+- A developer's commit to the folder belongs to the furthest stage along the line that has output (#12).
+- `rollback: {to: last_good}` doesn't restore a stage once a later stage of the line has built on it, since that would undo the later stage's work too; nor when an earlier stage of the line has changed since the good version.
 
 ---
 
@@ -768,6 +807,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **The orchestrator trailer isn't a security boundary.** Anyone can add `Orchestrator-Stage:` to a commit and it won't be reported as external. On GitHub, branch protection on the base branch (PRs required) limits who can land such commits; verifying the orchestrator's identity (signed or bot-authored commits) isn't built.
 - **Reviews are polled, not pushed.** The engine reads PRs when a command starts and between rounds; a review arriving later is acted on by the next `run`, `approve`, `rerun` or `pr review`. There's no webhook listener.
 - **The GitHub forge is tested against GitHub with one account.** A run against a private GitHub repository opened, closed and merged real PRs: commit statuses, review and inline-comment parsing, a reviewer's fixup, a merge by a person, a closed PR, a direct push to `main`, and reopening a PR on a reused branch all worked. Approve and request-changes reviews weren't possible there (GitHub refuses them from the PR's author). Acting as a GitHub App removed that: a second run, on another private repository, had the app's bot push the run's commits, open the implementation PR and post its exit-gate status; a person requested changes, the agent pushed a revision, the person approved, and the bot merged. Every commit and the PR were the bot's, the reviews were the person's, and the audit log verified against the anchors in the pushed commits. Conflicts and refused merges are still tested against a stand-in `gh` only, and the GitHub merge commit itself carries no audit anchor (GitHub writes it).
+- **A stage in an `extends` line redoes its work when an earlier stage changes.** It starts again from the earlier stage's new version, with its own previous version gone from its working folder; a three-way merge of its old changes onto the new version isn't attempted.
 - **One identity for every agent.** With a GitHub App, all stages act as the same bot; telling the requirements agent from the QA agent on GitHub would take one app per role.
 - **People's paths on GitHub, partly.** Assignment, escalation, failing and passing checks, a person merging, and a blocked issue closing itself ran against GitHub. Closing an assignment, adopting a PR the person opened, and requested changes on a human stage are tested on the local forge only.
 - **A human stage's PR can touch other artifacts.** The person's branch is checked for the stage's own artifact, but if it also changes another stage's files, those changes merge too. They're recorded as that stage's external changes (#12) and re-run what depends on them, rather than being refused.
@@ -805,4 +845,5 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `cli.py` | The CLI, the live Claude Code executor (prompt, tools and folder access per stage), the simulator and the demo |
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
+| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage, id tracing, changes outside allowed files |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |

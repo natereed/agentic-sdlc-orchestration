@@ -126,6 +126,12 @@ def load_workflow_from_yaml(
     """Parses a declarative YAML workflow into StageSpecs, agent configs, and a policy guard."""
     raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
     limits = load_limits(raw)
+    common_placeholders = {
+        # The orchestrator's own interpreter, so checks don't depend on PATH.
+        "python": shlex.quote(sys.executable),
+        # The workflow file's folder, for gate helpers kept beside it.
+        "workflow_dir": shlex.quote(str(Path(yaml_path).resolve().parent)),
+    }
 
     # 1. Compile global policy guardrails from YAML
     block_rules = raw.get("workflow", {}).get("global_policies", {}).get("block_patterns", [])
@@ -157,6 +163,14 @@ def load_workflow_from_yaml(
         unknown = [d for d in seed_from if d not in item.get("dependencies", [])]
         if unknown:
             raise ValueError(f"Stage '{nid}': seed_from {unknown} must also be listed in dependencies")
+        extends = item.get("extends")
+        if extends is not None:
+            if not artifact_dir:
+                raise ValueError(f"Stage '{nid}': extends needs an artifact_dir stage (it takes over a folder)")
+            if extends not in item.get("dependencies", []):
+                raise ValueError(f"Stage '{nid}': extends '{extends}' must also be listed in dependencies")
+            if extends in seed_from:
+                raise ValueError(f"Stage '{nid}': a stage can't both extend '{extends}' and seed from it")
         review = item.get("review")
         if review not in (None, "pr"):
             raise ValueError(f"Stage '{nid}': review must be 'pr' (or omitted), not {review!r}")
@@ -169,6 +183,8 @@ def load_workflow_from_yaml(
         agent_only = [k for k in ("timeout", "max_cost_usd") if k in item]
         if executor == "human" and agent_only:
             raise ValueError(f"Stage '{nid}': {agent_only} apply to agent stages; a person's stage has due_in")
+        if executor == "human" and extends:
+            raise ValueError(f"Stage '{nid}': extends applies to agent stages")
         if executor == "human" and item.get("requires_hitl"):
             raise ValueError(f"Stage '{nid}': a human stage is approved by reviewing its PR; drop requires_hitl")
         gate_cfg = item.get("exit_gate", {})
@@ -213,8 +229,10 @@ def load_workflow_from_yaml(
                     cmd = shell_cmd.format(
                         artifact_full_path=shlex.quote(str(candidate)),
                         artifact_dir=shlex.quote(str(staging_dir)),
-                        # The orchestrator's own interpreter, so checks don't depend on PATH.
-                        python=shlex.quote(sys.executable),
+                        # Read-only copies of the stage's inputs, one folder per input
+                        # (see OrchestrationEngine._snapshot_inputs).
+                        inputs_dir=shlex.quote(str(staging_dir.parent / "inputs")),
+                        **common_placeholders,
                     )
                     status, out, err = run_shell(cmd, staging_dir, check_timeout)
                     if status is None:
@@ -246,6 +264,7 @@ def load_workflow_from_yaml(
                 artifact_dir=artifact_dir,
                 include=include,
                 seed_from=seed_from,
+                extends=extends,
                 requires_hitl=item.get("requires_hitl", False),
                 review="pr" if executor == "human" else review,
                 executor=executor,
@@ -269,11 +288,16 @@ def load_workflow_from_yaml(
 
     # Entry gates and approval rules name other stages, so they're built once every stage is known.
     by_id = {spec.node_id: spec for spec in stages}
+    check_extends(by_id)
+    check_overlaps(by_id)
     people = People.from_yaml(raw)
     for item in raw.get("stages", []):
         spec = by_id[item["id"]]
-        if item.get("entry_gate"):
-            spec.entry_gate = make_entry_gate(spec, item["entry_gate"], by_id, Path(workspace_dir))
+        requires = parse_requires(spec.node_id, item.get("requires"), limits["check_timeout"])
+        if item.get("entry_gate") or requires:
+            spec.entry_gate = make_entry_gate(
+                spec, item.get("entry_gate") or {}, by_id, Path(workspace_dir), requires, common_placeholders,
+            )
         if "approval" in item:
             if not (spec.requires_hitl or spec.review == "pr"):
                 raise ValueError(
@@ -347,15 +371,105 @@ def parse_failure_settings(nid: str, item: dict, executor: str, agent_cfg: dict)
     return fallback_retries, {"to": to, "command": command, "timeout": timeout}
 
 
-def make_entry_gate(spec: StageSpec, cfg, by_id: Dict[str, StageSpec], workspace_dir: Path):
-    """Checks on a stage's inputs before it starts, one set per input.
+def check_extends(by_id: Dict[str, StageSpec]):
+    """extends: the later stage takes over the same folder; at most one stage extends each."""
+    extended_by: Dict[str, str] = {}
+    for spec in by_id.values():
+        if not spec.extends:
+            continue
+        base = by_id.get(spec.extends)
+        if base is None:
+            raise ValueError(f"Stage '{spec.node_id}': extends unknown stage '{spec.extends}'")
+        if base.artifact_dir != spec.artifact_dir:
+            raise ValueError(
+                f"Stage '{spec.node_id}': extends '{base.node_id}', so its artifact_dir must be "
+                f"'{base.artifact_dir}' too, not '{spec.artifact_dir}'"
+            )
+        if list(base.include) != list(spec.include):
+            raise ValueError(f"Stage '{spec.node_id}': extends '{base.node_id}', so its include must match {base.include}")
+        if base.node_id in extended_by:
+            raise ValueError(
+                f"Stages '{extended_by[base.node_id]}' and '{spec.node_id}' both extend '{base.node_id}'; "
+                f"a folder is handed on in a line, so only one stage may extend each"
+            )
+        extended_by[base.node_id] = spec.node_id
+    for spec in by_id.values():
+        stale_seeds = [d for d in spec.seed_from if d in extended_by]
+        if spec.executor == "human" and stale_seeds:
+            raise ValueError(
+                f"Stage '{spec.node_id}': a person's stage can't seed from {stale_seeds}, which later stages "
+                f"extend; seed from the last stage of the line instead"
+            )
+
+
+def check_overlaps(by_id: Dict[str, StageSpec]):
+    """Two stages may write the same files only if one extends the other (directly or along a line).
+
+    Otherwise each would see the other's output as a change to its own, and re-run forever.
+    """
+    def chain_root(spec: StageSpec) -> str:
+        while spec.extends:
+            spec = by_id[spec.extends]
+        return spec.node_id
+
+    specs = list(by_id.values())
+    for i, a in enumerate(specs):
+        for b in specs[i + 1:]:
+            pa, pb = Path(a.artifact_dir or a.artifact_path), Path(b.artifact_dir or b.artifact_path)
+            if not (pa == pb or pa in pb.parents or pb in pa.parents):
+                continue
+            if a.artifact_dir and b.artifact_dir and pa == pb and chain_root(a) == chain_root(b):
+                continue
+            raise ValueError(
+                f"Stages '{a.node_id}' and '{b.node_id}' both write '{a.artifact_ref}' / '{b.artifact_ref}'. "
+                f"Give each its own file or folder, or have the later stage extend the earlier one"
+            )
+
+
+def parse_requires(nid: str, raw, default_timeout: float) -> List[dict]:
+    """A stage's `requires:`, things outside the workflow that must hold before it starts.
+
+    requires:
+      - check: "docker info"                     # a shell command; must exit 0
+        message: "Docker isn't running: start it, then rerun this stage"
+        timeout: 1m                              # default: workflow.limits.check_timeout
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"Stage '{nid}': requires must be a list of {{check, message}} items")
+    out = []
+    for i, entry in enumerate(raw):
+        if not isinstance(entry, dict) or not isinstance(entry.get("check"), str) or not entry["check"].strip():
+            raise ValueError(f"Stage '{nid}': requires[{i}] needs a 'check' shell command")
+        unknown = sorted(set(entry) - {"check", "message", "timeout"})
+        if unknown:
+            raise ValueError(f"Stage '{nid}': unknown requires[{i}] settings {unknown}; use check, message, timeout")
+        out.append({
+            "check": entry["check"],
+            "message": entry.get("message"),
+            "timeout": parse_duration(entry.get("timeout"), f"Stage '{nid}' requires[{i}].timeout") or default_timeout,
+        })
+    return out
+
+
+def make_entry_gate(
+    spec: StageSpec, cfg, by_id: Dict[str, StageSpec], workspace_dir: Path,
+    requires: Optional[List[dict]] = None, placeholders: Optional[Dict[str, str]] = None,
+):
+    """Checks before a stage starts: its `requires:` commands, then its inputs, one set per input.
 
     entry_gate:
       architecture:                       # an input: a dependency, or `request`
         must_match: ['^##\\s+Trade-offs']
       implementation:
         required_files: [webhooks/handler.py]   # folder inputs: paths inside the folder
+
+    `requires:` commands run in the run's workspace with {python} and {workflow_dir}.
+    A failure stops the stage before any agent runs, so no attempt is spent on it.
     """
+    requires = requires or []
+    placeholders = placeholders or {}
     nid = spec.node_id
     inputs = list(spec.dependencies) or ["request"]
     if not isinstance(cfg, dict):
@@ -372,6 +486,14 @@ def make_entry_gate(spec: StageSpec, cfg, by_id: Dict[str, StageSpec], workspace
             raise ValueError(f"Stage '{nid}': entry_gate.{input_id}.required_files needs a folder (artifact_dir) input")
 
     def _gate(node_id: str, upstream_text: Dict[str, str]) -> tuple[bool, str]:
+        for req in requires:
+            cmd = req["check"].format(**placeholders)
+            status, out, err = run_shell(cmd, workspace_dir, req["timeout"])
+            if status != 0:
+                lines = (err.strip() or out.strip()).splitlines()
+                detail = f"timed out after {req['timeout']:.0f}s" if status is None else (lines[-1][:300] if lines else f"exit status {status}")
+                why = req["message"] or f"required check `{req['check']}` failed"
+                return False, f"{why} ({detail})"
         for input_id, checks in cfg.items():
             text = upstream_text.get(input_id)
             if text is None:

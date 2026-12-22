@@ -114,6 +114,13 @@ class RunRepo:
         except GitError:
             return None
 
+    def is_ancestor(self, older: str, newer: str) -> bool:
+        """True if older is newer or one of its ancestors."""
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", older, newer], cwd=self.root, capture_output=True,
+        )
+        return proc.returncode == 0
+
     def has_commit(self, sha: str) -> bool:
         try:
             self._git("cat-file", "-e", f"{sha}^{{commit}}")

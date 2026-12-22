@@ -40,6 +40,10 @@ class StageSpec:
     # (e.g. testing runs against the implementation). They must stay unchanged, and
     # are not part of this stage's output.
     seed_from: List[str] = field(default_factory=list)
+    # A stage that takes over an earlier stage's folder and builds on it (same
+    # artifact_dir). The earlier stage's output is then its own accepted commit,
+    # not the folder, which now holds the later stage's work.
+    extends: Optional[str] = None
     requires_hitl: bool = False
     # "pr": output goes to a branch and a pull request instead of straight to the
     # run's branch. Review replaces requires_hitl: approval merges it, and
@@ -205,6 +209,8 @@ class OrchestrationEngine:
     ):
         self.store = store
         self.stages: Dict[str, StageSpec] = {s.node_id: s for s in stages}
+        # extends lines: which stage took over each extended stage's folder.
+        self.extended_by: Dict[str, str] = {s.extends: s.node_id for s in stages if s.extends}
         self.executor = executor
         self.policy_guard = policy_guard
         self.workspace_dir = Path(workspace_dir)
@@ -272,10 +278,12 @@ class OrchestrationEngine:
         for nid in self.stages:
             dfs(nid)
 
-    def load_artifacts(self) -> Dict[str, str]:
+    def load_artifacts(self, run_id: str, pending: Optional[NodeRecord] = None) -> Dict[str, str]:
         """The run's request and each stage's current output, read from the workspace.
 
         Folder outputs are bundled into one text, the form used for hashing and gates.
+        A stage that another stage extends is read from its own accepted commit
+        (pending: a record not saved yet, used in place of the stored one).
         """
         artifacts: Dict[str, str] = {}
         request_path = self.workspace_dir / REQUEST_FILENAME
@@ -283,7 +291,7 @@ class OrchestrationEngine:
             artifacts[REQUEST_ID] = request_path.read_text(encoding="utf-8")
         for nid, spec in self.stages.items():
             if spec.artifact_dir:
-                bundle = bundle_dir(self.workspace_dir / spec.artifact_dir, spec.include)
+                bundle = bundle_dir(self._artifact_source(run_id, spec, pending), spec.include)
                 if bundle:
                     artifacts[nid] = bundle
                 continue
@@ -291,6 +299,71 @@ class OrchestrationEngine:
             if path.exists():
                 artifacts[nid] = path.read_text(encoding="utf-8")
         return artifacts
+
+    def _artifact_source(self, run_id: str, spec: StageSpec, pending: Optional[NodeRecord] = None) -> Path:
+        """The folder holding a folder stage's current output.
+
+        Usually the workspace folder. For a stage another stage extends, the folder
+        holds the later stage's work, so its own output is its accepted commit's
+        version, exported once per commit under .staging/.exports/.
+        """
+        live = self.workspace_dir / spec.artifact_dir
+        if spec.node_id not in self.extended_by:
+            return live
+        if pending is not None and pending.node_id == spec.node_id:
+            ref = pending.checkpoint_ref
+        else:
+            row = self.store.conn.execute(  # no row yet before the run's first start
+                "SELECT checkpoint_ref FROM node_states WHERE run_id = ? AND node_id = ?", (run_id, spec.node_id)
+            ).fetchone()
+            ref = row["checkpoint_ref"] if row else None
+        if not ref or not self.repo.has_commit(ref):
+            return live
+        export = self.workspace_dir / STAGING_DIRNAME / ".exports" / ref
+        if not export.is_dir():
+            partial = export.with_name(ref + ".partial")
+            shutil.rmtree(partial, ignore_errors=True)
+            try:
+                self.repo.export(ref, spec.artifact_dir, partial)
+            except GitError:
+                partial.mkdir(parents=True, exist_ok=True)  # nothing under artifact_dir at that commit
+            partial.rename(export)
+        return export / spec.artifact_dir
+
+    def _seed_source(self, run_id: str, spec: StageSpec) -> Path:
+        """Where a folder stage's working copy starts: its own accepted version, so it edits.
+
+        A stage that extends another starts from the earlier stage's current version
+        instead when that changed since this stage last built on it (it re-applies
+        its work on top); otherwise its own version already contains it.
+        """
+        own = self._artifact_source(run_id, spec)
+        if not spec.extends:
+            return own
+        own_ref = self.store.get_node(run_id, spec.node_id).checkpoint_ref
+        base_ref = self.store.get_node(run_id, spec.extends).checkpoint_ref
+        if (
+            own_ref and base_ref and self.repo.has_commit(own_ref) and self.repo.has_commit(base_ref)
+            and self.repo.is_ancestor(base_ref, own_ref)
+        ):
+            return own
+        return self._artifact_source(run_id, self.stages[spec.extends])
+
+    def _folder_holder(self, run_id: str, spec: StageSpec) -> str:
+        """In an extends line, the stage whose work the shared folder holds now.
+
+        The furthest stage along the line that has accepted output (or the first, if
+        none has). Developers' commits to the folder are credited to it alone.
+        """
+        root = spec
+        while root.extends:
+            root = self.stages[root.extends]
+        holder, nid = root.node_id, root.node_id
+        while nid in self.extended_by:
+            nid = self.extended_by[nid]
+            if self.store.get_node(run_id, nid).checkpoint_ref:
+                holder = nid
+        return holder
 
     def _sync_round(self, run_id: str, artifacts: Dict[str, str]) -> bool:
         """Brings the run up to date with the outside world before scheduling stages.
@@ -310,7 +383,7 @@ class OrchestrationEngine:
         merged = self._sync_reviews(run_id)
         external = self._sync_external_changes(run_id)
         if merged or external:
-            fresh = self.load_artifacts()
+            fresh = self.load_artifacts(run_id)
             artifacts.clear()
             artifacts.update(fresh)
         return merged or external
@@ -319,6 +392,8 @@ class OrchestrationEngine:
         """Records developers' commits to artifacts since the orchestrator last saw them."""
         found = False
         for nid, spec in self.stages.items():
+            if (spec.extends or nid in self.extended_by) and self._folder_holder(run_id, spec) != nid:
+                continue  # the folder holds a later stage's work: commits to it are that stage's
             rec = self.store.get_node(run_id, nid)
             commits = self.repo.external_commits(rec.checkpoint_ref, [spec.artifact_ref])
             if not commits:
@@ -503,7 +578,7 @@ class OrchestrationEngine:
         requested_by names whoever wrote a new or changed request.md (for separation of duties).
         """
         if artifacts is None:
-            artifacts = self.load_artifacts()
+            artifacts = self.load_artifacts(run_id)
         self.store.create_run(run_id, list(self.stages.keys()))
         # No commits yet (with .git present, head() is this repo's, not an enclosing one's;
         # a GitHub workspace is git-init'ed by hand before its first run).
@@ -588,7 +663,7 @@ class OrchestrationEngine:
         return list(spec.dependencies)
 
     def _snapshot_inputs(
-        self, input_ids: List[str], artifacts: Dict[str, str], inputs_dir: Path
+        self, run_id: str, input_ids: List[str], artifacts: Dict[str, str], inputs_dir: Path
     ) -> Dict[str, UpstreamArtifact]:
         """Copies each input into a read-only folder the agent can Read from.
 
@@ -607,7 +682,7 @@ class OrchestrationEngine:
                 continue
             dep = self.stages[dep_id]
             if dep.artifact_dir:
-                copy_files(self.workspace_dir / dep.artifact_dir, root, dep.include)
+                copy_files(self._artifact_source(run_id, dep), root, dep.include)
             else:
                 # Single-file outputs from this run may not be on disk yet, so write
                 # them from the in-memory artifacts.
@@ -706,15 +781,18 @@ class OrchestrationEngine:
         # Promotion checks for commits to this stage's artifact made after this point.
         base_sha = self.repo.head()
         try:
-            upstream = self._snapshot_inputs(input_ids, artifacts, stage_root / "inputs")
+            upstream = self._snapshot_inputs(run_id, input_ids, artifacts, stage_root / "inputs")
             # Starts from this stage's own last accepted output; seed_from files are
             # layered on top in each attempt (_seed_upstream) and are never promoted.
             # With an open PR, the latest revision on its branch (including any
             # reviewer commits) is the starting point instead.
-            seed_dir, review_feedback = target, None
+            # A stage another stage extends starts from its own accepted version, not
+            # the folder (which holds the later stage's work).
+            seed_dir = self._seed_source(run_id, spec) if spec.artifact_dir else None
+            review_feedback = None
             pr = self._open_pr(run_id, spec)
             if pr:
-                seed_dir, review_feedback = self._prepare_revision(run_id, spec, pr, stage_root, target)
+                seed_dir, review_feedback = self._prepare_revision(run_id, spec, pr, stage_root, seed_dir)
             reset_staging(staging, seed_from=seed_dir, include=spec.include)
             if pr and not spec.artifact_dir:
                 review_feedback = self._stage_previous_file(spec, pr, staging, review_feedback)
@@ -1121,7 +1199,7 @@ class OrchestrationEngine:
         paths = [REQUEST_FILENAME] + [self.stages[n].artifact_ref for n in sorted(cone | {spec.node_id})]
         if self.repo.dirty(paths):
             return
-        live = self.load_artifacts()
+        live = self.load_artifacts(rec.run_id, pending=rec)
         if hash_content(live.get(spec.node_id, "")) != rec.output_hash:
             return
         if self._live_input_hash(spec, live) != rec.input_hash:
@@ -1207,12 +1285,24 @@ class OrchestrationEngine:
         if changing:
             return f"upstream stages {changing} are not COMPLETED"
         members = cone | {nid}
+        for n in sorted(members):
+            later = self.extended_by.get(n)
+            if later is None:
+                continue
+            if later not in members and self.store.get_node(run_id, later).checkpoint_ref:
+                return (
+                    f"'{later}' has built on '{n}' in the same folder; restoring the folder would "
+                    f"undo its work too"
+                )
+            ref = self.store.get_node(run_id, n).checkpoint_ref
+            if ref and not self.repo.is_ancestor(ref, good):
+                return f"'{n}' (which '{later}' builds on) has changed since that version"
         paths = [REQUEST_FILENAME] + [self.stages[n].artifact_ref for n in sorted(members)]
         dirty = self.repo.dirty(paths)
         if dirty:
             return f"uncommitted changes to {', '.join(dirty[:5])}"
 
-        before = self.load_artifacts()
+        before = self.load_artifacts(run_id)
         self.repo.restore(good, paths)
         sha = self.repo.commit(
             paths, f"Roll back {nid} and its inputs to {good[:10]}\n\n"
@@ -1220,7 +1310,7 @@ class OrchestrationEngine:
         )
         if sha:
             self._publish_base()
-        live = self.load_artifacts()
+        live = self.load_artifacts(run_id)
         artifacts.clear()
         artifacts.update(live)
         head = self.repo.head()
@@ -1599,7 +1689,7 @@ class OrchestrationEngine:
 
         rec.status = NodeStatus.COMPLETED
         rec.checkpoint_ref = status.merge_sha or self.repo.head()
-        rec.output_hash = hash_content(self.load_artifacts().get(nid, ""))
+        rec.output_hash = hash_content(self.load_artifacts(run_id, pending=rec).get(nid, ""))
         rec.last_error = f"Approval bypassed: {bypassed}" if bypassed else None
         self._accept(spec, rec)
         self.store.upsert_node(rec)

@@ -4,6 +4,7 @@ Each stage attempt works in a private staging folder. Nothing in the run's
 workspace changes until the attempt passes policy and exit gates; then the
 staged files are promoted into place.
 """
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -29,16 +30,28 @@ def _ignored(rel: Path) -> bool:
 def list_files(root: Path, include: Iterable[str], exclude: Iterable[str] = ()) -> List[Path]:
     """Files under root matching any include glob, sorted by relative path.
 
+    An include pattern starting with "!" leaves out the files it matches instead,
+    whichever other pattern matched them: ["**/*", "!target/**"] is everything but
+    a build's output. "!" patterns are matched against the relative path with
+    fnmatch, where * also crosses folders.
     exclude holds relative paths (posix) to leave out, e.g. files seeded from upstream.
     """
     if not root.is_dir():
         return []
     skip = set(exclude)
+    patterns = list(include)
+    negated = [p[1:] for p in patterns if p.startswith("!")]
     found = set()
-    for pattern in include:
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            continue
         for path in root.glob(pattern):
             rel = path.relative_to(root)
-            if path.is_file() and not _ignored(rel) and rel.as_posix() not in skip:
+            posix = rel.as_posix()
+            if (
+                path.is_file() and not _ignored(rel) and posix not in skip
+                and not any(fnmatch.fnmatchcase(posix, neg) for neg in negated)
+            ):
                 found.add(path)
     return sorted(found, key=lambda p: p.relative_to(root).as_posix())
 
