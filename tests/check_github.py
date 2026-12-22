@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from orchestrator.engine import OrchestrationEngine
 from orchestrator.forge import GitHubForge
 from orchestrator.gitrepo import RunRepo
-from orchestrator.loader import load_workflow_from_yaml
+from orchestrator.loader import load_people, load_workflow_from_yaml
 from orchestrator.state import NodeStatus, StateStore
 
 YAML = """
@@ -55,6 +55,8 @@ class FakeGh(GitHubForge):
         self.comments = {}
         self.statuses = []
         self.calls = []
+        self.requested = []
+        self.no_access = set()
         self.refuse_merges = 0      # next N `pr merge` calls fail
         self.mergeable = "MERGEABLE"
 
@@ -73,6 +75,13 @@ class FakeGh(GitHubForge):
         if a[:2] == ["pr", "comment"]:
             self.comments.setdefault(int(a[2]), []).append(input_text)
             return ""
+        if a[0] == "api" and "/requested_reviewers" in " ".join(a):
+            assert a[1:3] == ["-X", "POST"] and a[4] == "-f" and len(a) == 6, a
+            login = a[5].removeprefix("reviewers[]=")
+            if login in self.no_access:
+                raise RuntimeError("gh api -X POST failed: Reviews may only be requested from collaborators.")
+            self.requested.append((a[3], login))
+            return "{}"
         if a[0] == "api" and "statuses" in " ".join(a):
             self.statuses.append(a)
             return "{}"
@@ -228,5 +237,33 @@ try:
     check("7 conflict raises MergeConflict", False)
 except MergeConflict:
     check("7 conflict raises MergeConflict", True)
+
+# 8. Reviews are requested on GitHub; one that GitHub refuses is recorded and doesn't stop the run.
+tmp = Path(tempfile.mkdtemp())
+origin = tmp / "origin.git"
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+ws = tmp / "ws"
+ws.mkdir()
+git(ws, "init", "-q", "-b", "main")
+git(ws, "remote", "add", "origin", str(origin))
+(tmp / "wf.yaml").write_text("""
+workflow:
+  people:
+    gone: {roles: [engineer], github: gone-gh}
+    rita: {roles: [engineer], github: Rita}
+""" + YAML + "    approval: {roles: [engineer]}\n")
+stages, _, guard = load_workflow_from_yaml(str(tmp / "wf.yaml"), ws)
+store = StateStore(str(tmp / "s.db"))
+gh = FakeGh(RunRepo(ws), origin)
+gh.no_access = {"gone-gh"}
+eng = OrchestrationEngine(store, stages, Exec(), guard, workspace_dir=ws, forge=gh, people=load_people(str(tmp / "wf.yaml")))
+check("8 the run waits for review although one request was refused", run() == "AWAITING_APPROVAL", store.get_node("r", "impl"))
+check("8 the other reviewer was still asked", gh.requested == [("repos/{owner}/{repo}/pulls/1/requested_reviewers", "rita")], gh.requested)
+check("8 the request is recorded", [e["reviewers"] for e in store.events_of("r", "REVIEW_REQUESTED", "impl")] == [["rita"]])
+bad = store.events_of("r", "REVIEW_REQUEST_FAILED", "impl")
+check("8 the refusal is recorded with its reason", len(bad) == 1 and bad[0]["reviewer"] == "gone-gh"
+      and "collaborators" in bad[0]["error"], bad)
+gh.review(1, "rita", "APPROVED", "")
+check("8 her approval merges it", run() == "COMPLETED", store.get_node("r", "impl"))
 
 print("\nALL PASS" if not failures else f"\n{len(failures)} FAILED: {failures}")

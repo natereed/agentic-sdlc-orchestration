@@ -10,7 +10,7 @@ from pathlib import Path
 REPO = str(Path(__file__).resolve().parent.parent)
 sys.path.insert(0, REPO)
 from orchestrator.engine import ApprovalRefused, OrchestrationEngine
-from orchestrator.forge import APPROVED, LocalForge
+from orchestrator.forge import APPROVED, CHANGES_REQUESTED, LocalForge
 from orchestrator.gitrepo import RunRepo
 from orchestrator.loader import load_people, load_workflow_from_yaml
 from orchestrator.state import NodeStatus, StateStore
@@ -236,6 +236,48 @@ tmp, ws, store, forge, eng = setup(stages_yaml="stages:\n  - {id: a, artifact: a
 run(eng)
 check("N1 no rules: anyone may approve", eng.approve_node("r", "a", "whoever") is None
       and store.get_node("r", "a").status == NodeStatus.COMPLETED)
+
+# ---------------------------------------------------------------------------
+# V. Reviews are requested from the people whose approval would count
+TEAM = """
+workflow:
+  people:
+    ana:  {roles: [architect], github: ana-gh}
+    ben:  {roles: [engineer], emails: [ben@example.com], github: ben-gh}
+    bo:   {roles: [engineer], emails: [bo@example.com], github: bo-gh}
+    cy:   {roles: [engineer], emails: [cy@example.com]}
+    app:  {roles: [], github: "app[bot]"}
+"""
+ONE_PR = "stages:\n  - {id: impl, artifact: impl.md, review: pr, approval: %s}\n"
+
+
+def asked(store):
+    return [e["reviewers"] for e in events(store, "REVIEW_REQUESTED", "impl")]
+
+
+tmp, ws, store, forge, eng = setup(ONE_PR % "{roles: [engineer], separate_from: [author]}", TEAM)
+run(eng)
+check("V1 a new PR asks everyone with the role and a login, and nobody else", asked(store) == [["ben-gh", "bo-gh"]], asked(store))
+shown = [a["body"] for a in forge.activity(1) if a["kind"] == "review_request"]
+check("V1 the PR shows who was asked", shown == ["Asked for a review: ben-gh", "Asked for a review: bo-gh"], shown)
+run(eng)
+check("V1 waiting for the review doesn't ask again", len(asked(store)) == 1, asked(store))
+wt = tmp / "bo"
+git(ws, "worktree", "add", "-q", str(wt), store.get_stage_pr("r", "impl").branch)
+(wt / "impl.md").write_text("bo's fix\n")
+git(wt, "commit", "-qam", "Fix by bo", author=("Bo", "bo@example.com"))
+git(ws, "worktree", "remove", str(wt))
+forge.submit_review(1, "ben-gh", CHANGES_REQUESTED, "tidy up")
+run(eng)
+check("V2 a revision asks again, but not someone who has committed to it", asked(store)[1:] == [["ben-gh"]], asked(store))
+
+tmp, ws, store, forge, eng = setup(ONE_PR % "{separate_from: [author]}", TEAM)
+run(eng)
+check("V3 without roles, every listed person is asked, but never a bot", asked(store) == [["ana-gh", "ben-gh", "bo-gh"]], asked(store))
+
+tmp, ws, store, forge, eng = setup("stages:\n  - {id: impl, artifact: impl.md, review: pr}\n", TEAM)
+run(eng)
+check("V4 a stage without approval rules asks nobody", asked(store) == [] and store.get_stage_pr("r", "impl"), asked(store))
 
 # ---------------------------------------------------------------------------
 # C. The CLI: identity from git config, refusals as errors

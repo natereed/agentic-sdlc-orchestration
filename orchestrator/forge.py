@@ -87,6 +87,9 @@ class Forge(Protocol):
 
     def open_pr(self, branch: str, base: str, title: str, body: str) -> PRRef: ...
 
+    def request_review(self, number: int, login: str) -> None:
+        """Asks someone to review the PR. Raises RuntimeError if the forge refuses, e.g. they have no access."""
+
     def comment(self, number: int, body: str) -> None: ...
 
     def set_check(self, number: int, sha: str, ok: bool, description: str) -> None: ...
@@ -159,7 +162,7 @@ class LocalForge:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
                     number INTEGER NOT NULL,
-                    kind TEXT NOT NULL,          -- review | comment | check (PRs and issues alike)
+                    kind TEXT NOT NULL,          -- review | review_request | comment | check (PRs and issues alike)
                     actor TEXT NOT NULL,
                     state TEXT,                  -- review state, or check success/failure
                     body TEXT,
@@ -198,6 +201,9 @@ class LocalForge:
                 (self.run_id, number, branch, base, title, body, OPEN, iso_now()),
             )
         return PRRef(number, self.url(number))
+
+    def request_review(self, number: int, login: str) -> None:
+        self._activity(number, "review_request", "orchestrator", None, f"Asked for a review: {login}", None)
 
     def comment(self, number: int, body: str, actor: str = "orchestrator") -> None:
         self._activity(number, "comment", actor, None, body, None)
@@ -445,6 +451,13 @@ class GitHubForge:
             input_text=body,
         ).strip().splitlines()[-1]
         return PRRef(int(url.rstrip("/").rsplit("/", 1)[-1]), url)
+
+    def request_review(self, number: int, login: str) -> None:
+        # The REST API, not `gh pr edit --add-reviewer`, which also reads the organization's teams.
+        self._gh(
+            "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/pulls/{number}/requested_reviewers",
+            "-f", f"reviewers[]={login}",
+        )
 
     def comment(self, number: int, body: str) -> None:
         self._gh("pr", "comment", str(number), "--body-file", "-", input_text=body)

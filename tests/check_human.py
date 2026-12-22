@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from orchestrator.engine import OrchestrationEngine
 from orchestrator.forge import APPROVED, CHANGES_REQUESTED, LocalForge
 from orchestrator.gitrepo import RunRepo
-from orchestrator.loader import load_workflow_from_yaml
+from orchestrator.loader import load_people, load_workflow_from_yaml
 from orchestrator.state import NodeStatus, StateStore
 
 failures = []
@@ -50,7 +50,7 @@ def setup(yaml_text, executor, blocked_issues=True):
     forge = LocalForge(store.conn, RunRepo(ws), "r")
     now = [1_000_000.0]
     eng = OrchestrationEngine(store, stages, executor, guard, workspace_dir=ws, forge=forge,
-                              blocked_issues=blocked_issues, clock=lambda: now[0])
+                              blocked_issues=blocked_issues, clock=lambda: now[0], people=load_people(str(tmp / "wf.yaml")))
     run = lambda: asyncio.run(eng.run("r"))
     return tmp, ws, store, forge, eng, run, now
 
@@ -259,5 +259,35 @@ check("B5 dismissed issue recorded, stage still failed",
 tmp5, ws5, store5, forge5, eng5, run5, _ = setup(BLOCK_YAML, BlockingExec(), blocked_issues=False)
 run5()
 check("B6 no issue when disabled", store5.get_task("r", "test") is None)
+
+# ---------------------------------------------------------------------------
+# V. A person's delivery: reviews are requested once its checks pass, and not from its author
+TEAM_YAML = """
+workflow:
+  people:
+    dana: {roles: [engineer], emails: [dana@example.com], github: dana-gh}
+    rita: {roles: [engineer], github: rita-gh}
+stages:
+  - id: design
+    artifact: DESIGN.md
+    executor: human
+    assignees: [dana-gh]
+    exit_gate:
+      must_match: ['^## Risks']
+    approval: {roles: [engineer], separate_from: [author]}
+"""
+tmp, ws, store, forge, eng, run, now = setup(TEAM_YAML, AgentExec())
+run()
+wt = tmp / "dana"
+git(ws, "worktree", "add", "-q", str(wt), "orchestrator/r/design")
+(wt / "DESIGN.md").write_text("# Design\n")
+git(wt, "add", "DESIGN.md")
+git(wt, "commit", "-qm", "Draft")
+check("V1 a delivery that fails its checks asks nobody", run() == "AWAITING_HUMAN" and store.get_stage_pr("r", "design")
+      and not events(store, "REVIEW_REQUESTED"), events(store, "REVIEW_REQUESTED"))
+(wt / "DESIGN.md").write_text("# Design\n\n## Risks\n- none\n")
+git(wt, "commit", "-qam", "Add risks")
+check("V2 once it passes, the other engineer is asked, not the author", run() == "AWAITING_APPROVAL"
+      and [e["reviewers"] for e in events(store, "REVIEW_REQUESTED")] == [["rita-gh"]], events(store, "REVIEW_REQUESTED"))
 
 print("\nALL PASS" if not failures else f"\n{len(failures)} FAILED: {failures}")

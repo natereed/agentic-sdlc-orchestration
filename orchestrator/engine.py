@@ -1602,7 +1602,34 @@ class OrchestrationEngine:
         )
         meta = {"number": pr.number, "url": pr.url, "head": head, "changed": changed}
         self.store.emit_event(run_id, event, nid, metadata=meta)
+        self._request_reviews(run_id, spec, pr)
         self.store.emit_event(run_id, "HITL_CHECKPOINT_PAUSED", nid, duration_ms=duration_ms, metadata=meta)
+
+    def _request_reviews(self, run_id: str, spec: StageSpec, pr: StagePR):
+        """Asks everyone whose approval of the PR's head would count to review it.
+
+        Called for each new version, because a forge drops a request once it's answered.
+        Someone who can't be asked is recorded, and doesn't stop the run.
+        """
+        if not spec.approval:
+            return
+        asked = []
+        for person in self.people.people.values():
+            logins = sorted(name for name in person.logins if not name.endswith("[bot]"))
+            if not logins or self.approval_refusal(run_id, spec, person.id, pr.head_sha):
+                continue
+            for login in logins:
+                try:
+                    self.forge.request_review(pr.number, login)
+                    asked.append(login)
+                except RuntimeError as err:
+                    self.store.emit_event(run_id, "REVIEW_REQUEST_FAILED", spec.node_id, metadata={
+                        "number": pr.number, "reviewer": login, "error": str(err)[:500],
+                    })
+        if asked:
+            self.store.emit_event(run_id, "REVIEW_REQUESTED", spec.node_id, metadata={
+                "number": pr.number, "reviewers": asked, "head": pr.head_sha,
+            })
 
     def _pr_body(
         self, run_id: str, spec: StageSpec, attempt: int, rationale: str, upstream_hashes: Dict[str, str]
@@ -2091,6 +2118,7 @@ class OrchestrationEngine:
                 task.number, f"Checks passed on `{head[:10]}` ({commit.author}). PR #{pr.number} is ready for review."
             )
             self.store.emit_event(run_id, "DELIVERY_CHECKS_PASSED", nid, metadata=meta)
+            self._request_reviews(run_id, spec, pr)
             self.store.emit_event(run_id, "HITL_CHECKPOINT_PAUSED", nid, metadata=meta)
         else:
             rec.status = NodeStatus.AWAITING_HUMAN
