@@ -1,6 +1,6 @@
 # Plan: greenfield URL shortener, built by the orchestrator
 
-Status: draft, not yet run. Covers the greenfield scenario of the assignment
+Status: ready to run; not yet run (see section 11, "Status and handoff"). Covers the greenfield scenario of the assignment
 (section 5, "Three scenarios"). The brownfield and ambiguous scenarios build on
 its output and get their own plans.
 
@@ -194,10 +194,87 @@ service.
 | Single Postgres sequence limits scale-out and is a single point of failure | Called out as a known issue with the global-counter options; not fixed in greenfield |
 | Sequential codes can be enumerated | Stated assumption that links are public; scramble or random private codes listed as follow-ups |
 | In-memory click queue loses clicks on a crash | Stated trade-off; durable delivery is a brownfield follow-up |
-| One person plays every role | Approval rules relaxed for this run and said so (open decision) |
+| One person plays every role | Approval rules relaxed for this run and said so (decided: section 10) |
 
-## 10. Open decisions
+## 10. Decisions
 
-1. Target repository: a new empty private repo (recommended) or `urlshortener`.
-2. Approvals with one person: relax to one approver per checkpoint and state it
-   (recommended), add a second reviewer, or map roles to separate identities.
+1. Target repository: a new empty private repo, `natereed/url-shortener-agentic`.
+2. Approvals with one person: one approver per checkpoint, separated only from
+   the output's author; the workflow's comments say how to restore the stricter
+   rules, and the write-up states it.
+
+## 11. Status and handoff
+
+Updated 2026-12-22. The run moves to another machine, because Docker can't run
+on the one used so far.
+
+**Done (all on `main`):**
+- the orchestrator changes in section 6 (`98ed6e6`);
+- `workflows/urlshortener.yaml`, the request, the required-operations contract
+  and `gates/quiet.py` (`0a1fbdc`); `tests/run_all.py` passes (13 scripts);
+- the GitHub App (`codemonkeynlfqarthvqqlyhs`, App ID 6333631) verified live
+  on another repository (`app-001` on `natereed/orchestrator-app-test`);
+- `natereed/url-shortener-agentic` created: private and empty.
+
+**Before the first run, on the machine that runs it:**
+1. Tools: git, `gh` logged in as `natereed`, Python 3.13 with `uv`, `openssl`,
+   Java 25, Maven 3.9+, Docker running (`docker info` succeeds), and Claude
+   Code logged in.
+2. Clone `natereed/agentic-sdlc-orchestration`; `uv sync`.
+3. The app's private key at `~/.config/sdlc-orchestrator/app.pem`, mode 600
+   (preferably a new key generated for that machine on the app's settings
+   page), or `ORCHESTRATOR_GITHUB_APP_KEY` pointing at it. Never commit it.
+4. The app installed on `natereed/url-shortener-agentic` (GitHub settings,
+   Applications, the app, Configure: add the repository). Not done yet as of
+   this update. To check access:
+   ```bash
+   uv run python -c "from orchestrator.github_app import GitHubAppAuth as A; \
+   a = A({'app_id': 6333631, 'private_key': '~/.config/sdlc-orchestrator/app.pem'}, \
+   lambda: 'https://github.com/natereed/url-shortener-agentic.git'); a.token(); print('ok', a.identity())"
+   ```
+5. The run workspace, with the repository as its remote:
+   ```bash
+   git init -b main .orchestrator/workspace/greenfield-001
+   git -C .orchestrator/workspace/greenfield-001 remote add origin \
+     https://github.com/natereed/url-shortener-agentic.git
+   ```
+6. `uv run python tests/run_all.py` passes there too.
+
+**The run:**
+```bash
+uv run python cli.py run --live --workflow workflows/urlshortener.yaml \
+  --run-id greenfield-001 --request-file workflows/requests/urlshortener-greenfield.md
+```
+It stops at each human step; after each, continue with the command it names.
+- **Architecture:** read `architecture.md` in the workspace, then
+  `uv run python cli.py approve --live --workflow workflows/urlshortener.yaml
+  --run-id greenfield-001 --node architecture --approver natereed`
+  (`--approver natereed`: the workflow lists the GitHub login, not an email).
+- **implementation_core PR:** review it on GitHub as `natereed`. Request
+  changes once on purpose, to show the revision loop; approve the revision.
+  Then `run` again (the same command as above) so the orchestrator merges it
+  and goes on. Reviews are polled, not pushed.
+- **implementation_analytics and testing PRs:** review and approve each on
+  GitHub, then `run` again.
+- **Release:** read `release.json`, then `approve ... --node release_readiness
+  --approver natereed`.
+- `uv run python cli.py status --workflow workflows/urlshortener.yaml --run-id
+  greenfield-001` shows where it is and what each gate still needs.
+
+If a stage fails: `status` gives the error. Docker down shows as a failed
+entry gate; start Docker, then `cli.py rerun --live --workflow
+workflows/urlshortener.yaml --run-id greenfield-001 --node <stage>`. A usage
+limit pauses the run; `run` again after it resets.
+
+**Afterwards:** `metrics --run-id greenfield-001`, `audit verify --run-id
+greenfield-001` and `history --run-id greenfield-001`, then write
+`docs/scenarios/greenfield.md` (section 8).
+
+**Notes for whoever picks this up:**
+- Commit or push only when asked; branch first when on `main`. Commit messages
+  end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- This repository is public: keep emails and keys out of committed files.
+- Don't run tests against `natereed/urlshortener` (a practice repository the
+  app is also installed on).
+- `natereed/orchestrator-app-test` holds the earlier live app test; it can be
+  deleted once it's no longer needed (needs the `delete_repo` scope).
