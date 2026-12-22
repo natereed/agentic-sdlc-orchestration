@@ -1,0 +1,404 @@
+# URL shortener 1.1: a bug fix, a refactor and an enhancement to the released service
+# (docs/plans/brownfield-urlshortener.md).
+#
+#   change_request -> impact_analysis (approval) -> contract_change ----------\
+#                                                -> bugfix (PR) -> refactor (PR) -> enhancement (PR)
+#   -> verification (PR)  \
+#   -> docs_update         -> release_readiness (approval)
+#
+# The run starts from the greenfield release (workflow.baseline). contract_change runs
+# in parallel with bugfix, which doesn't change the API; the enhancement joins them.
+# The code stages build on one service/ folder in turn (extends), one PR each, so each
+# change can be reviewed, and reverted, on its own.
+#
+# Request: workflows/requests/urlshortener-brownfield.md. The run workspace must be a
+# clone of the service's repository, with its tags.
+workflow:
+  name: urlshortener-brownfield
+  version: "1.0"
+  # The released service this run changes. Agents and gates read these paths, as of
+  # this tag, from the read-only input "baseline".
+  baseline:
+    ref: greenfield-v1
+    paths: [service, openapi.yaml, docs, requirements.md, architecture.md, threat-model.md]
+  global_policies:
+    block_patterns:
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS access key detected"
+      - pattern: 'sk-[a-zA-Z0-9]{20,}'
+        reason: "Hardcoded API secret key detected"
+      - pattern: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+        reason: "Private key in the output"
+      - pattern: 'gh[pousr]_[A-Za-z0-9]{30,}'
+        reason: "GitHub token in the output"
+      - pattern: 'rm\s+-rf\s+/'
+        reason: "Destructive filesystem command detected"
+  limits:
+    max_cost_usd: 35     # API-equivalent dollars for the whole run
+    stage_timeout: 45m   # each agent attempt: the code stages build and test as they go
+    check_timeout: 15m   # each gate command: Maven with Testcontainers
+  # One person plays every role in this run, so each gate needs one approver and
+  # keeps only the author separation (whoever committed to the output can't
+  # approve it). With more reviewers, restore min_approvers: 2 on the release and
+  # separate_from: [implementation_core, implementation_analytics] on testing.
+  # People are matched by GitHub login (PR reviews) or by --approver for
+  # `cli.py approve`: pass --approver natereed, or add your email under emails.
+  people:
+    nate:
+      roles: [product-owner, architect, engineer, qa, release-manager]
+      github: natereed
+    codemonkey-bot:            # the app's bot: listed with no roles, so it can never approve
+      roles: []
+      github: "codemonkeynlfqarthvqqlyhs[bot]"
+  review:
+    forge: github
+    remote: origin
+    max_rounds: 3
+    github_app:
+      app_id: 6333631
+      # Outside any repository; ORCHESTRATOR_GITHUB_APP_KEY overrides this path.
+      private_key: ~/.config/sdlc-orchestrator/app.pem
+
+stages:
+  - id: change_request
+    artifact: changes/v1.1/change-request.md
+    baseline: true
+    max_retries: 1
+    agent:
+      role: "Product Requirements Analyst"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Turn the request in request.md into precise change requirements for the
+        existing service, whose code and documents are in the baseline input. Read
+        the baseline's requirements.md first.
+
+        - Requirements as list items starting with their id: "- CR-1: ...". One
+          behaviour each, testable. Say which existing FR-n or NFR-n each one
+          changes, extends or must preserve.
+        - "## Unchanged behaviour": what existing clients rely on that must stay.
+        - "## Assumptions": where the request is silent.
+        - "## Open questions": what a product owner should still decide, each with
+          the assumption made.
+        - "## Out of scope".
+        Describe behaviour, not the solution. Never write TBD.
+    exit_gate:
+      min_length: 1500
+      must_match:
+        - '^\W*CR-1\b'
+        - '\bFR-\d+\b'
+        - '^##\s+Unchanged behaviour'
+        - '^##\s+Assumptions'
+        - '^##\s+Open questions'
+        - '^##\s+Out of scope'
+      must_not_match: ['\bTBD\b']
+
+  - id: impact_analysis
+    dependencies: [change_request]
+    artifact: changes/v1.1/impact-analysis.md
+    baseline: true
+    requires_hitl: true
+    approval:
+      roles: [architect]
+      separate_from: [author]
+    max_retries: 2
+    agent:
+      role: "Principal Engineer"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Analyse what the change requirements mean for the existing code, in the
+        baseline input. Read the code; don't rely on the architecture document where
+        they differ, and say where they do. Cite code as path:line, relative to the
+        baseline folder (e.g. `service/src/main/java/.../LinkService.java:42`): a gate
+        checks that every citation exists.
+
+        - "## Root cause": how the reported bug happens, step by step through the
+          code, and what is already wrong in stored data because of it.
+        - "## Impacted components": each module, API operation, table, index and
+          configuration setting affected, by which requirement, with citations; and
+          what looks related but isn't affected.
+        - "## Data flows": create, redirect, click writing and details, before and
+          after.
+        - "## Compatibility": existing clients, existing rows, and old and new
+          instances running side by side during a deployment.
+        - "## Design": the approach for the bug fix, the refactor and the enhancement,
+          with the alternatives and why not.
+        - "## Risks": "- R-1: ..." each with a mitigation a test can check.
+        - "## Rollback": how to go back to the released version after each step,
+          migrations included.
+        - "## Task breakdown": "- T-1: ..." in build order with dependencies, grouped
+          by stage: bugfix, refactor, enhancement, verification, docs.
+        Refer to requirements by id (CR-n).
+    exit_gate:
+      min_length: 4000
+      must_match:
+        - '^##\s+Root cause'
+        - '^##\s+Impacted components'
+        - '^##\s+Data flows'
+        - '^##\s+Compatibility'
+        - '^##\s+Design'
+        - '^##\s+Risks'
+        - '^\W*R-1\b'
+        - '^##\s+Rollback'
+        - '^##\s+Task breakdown'
+        - '^\W*T-1\b'
+        - '\bCR-1\b'
+      shell_check: >-
+        {python} {workflow_dir}/gates/cited_refs.py {artifact_full_path} {inputs_dir}/baseline --min 10
+
+  # In parallel with bugfix: the fix doesn't change the API.
+  - id: contract_change
+    dependencies: [change_request, impact_analysis]
+    artifact: openapi.yaml
+    baseline: true
+    max_retries: 2
+    agent:
+      role: "API Designer"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Update the service's OpenAPI contract (openapi.yaml in the baseline input) for
+        the change requirements. Reply with the whole updated document. Change only
+        what they need, keep everything else as it is, and bump info.version. The
+        change must be backward compatible: a gate compares the two versions.
+    exit_gate:
+      must_match: ['^openapi:\s*["\'']?3\.1', 'idleExpiryDays']
+      shell_check: >-
+        {python} {workflow_dir}/gates/openapi_compat.py {inputs_dir}/baseline/openapi.yaml {artifact_full_path} &&
+        {python} {workflow_dir}/gates/openapi_coverage.py
+        {workflow_dir}/contracts/urlshortener-operations.yaml {artifact_full_path}
+
+  - id: bugfix
+    dependencies: [change_request, impact_analysis]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    baseline: true
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node bugfix`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 8
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the released service. Fix the reported bug, following
+        the impact analysis's bugfix tasks. Nothing else: the refactor and the
+        enhancement are later stages.
+
+        - First write the regression tests, in classes named *RegressionTest, and see
+          them fail. They must use only what the released version already has, because
+          the gate runs them on it and they must fail there on an assertion.
+        - Then fix the cause, with a new Flyway migration for existing data if it needs
+          one. Never edit an existing migration.
+        - Test the migration on a database with rows written by the released version,
+          in a class with another name (it can't run on the released version).
+
+        Existing tests stay as they are unless they assert the bug itself; say which,
+        and why, in your summary. Run `mvn -q -B verify` yourself and fix failures
+        before you finish; the gate runs it again.
+    exit_gate:
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/baseline/service .
+        --allow '*' --freeze 'src/main/resources/db/migration/*' --freeze 'src/main/java/db/migration/*' &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/openapi_coverage.py {inputs_dir}/baseline/openapi.yaml target/openapi.json &&
+        {python} {workflow_dir}/gates/fails_on_baseline.py {inputs_dir}/baseline/service .
+        --tests 'src/test/*RegressionTest.java'
+
+  - id: refactor
+    dependencies: [bugfix, change_request, impact_analysis]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: bugfix
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node refactor`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 6
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the service with the bug fixed. Do the impact
+        analysis's refactor tasks: one component owns whether a link is active, expired
+        or deleted, and everything else asks it. Behaviour must not change.
+
+        - Don't edit or remove any existing test: they show the behaviour is the same,
+          and the gate checks they're untouched. You may add tests for the new
+          component.
+        - No schema, API or configuration changes, and no part of the enhancement.
+
+        Run `mvn -q -B verify` yourself before you finish; the gate runs it again.
+    exit_gate:
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/bugfix .
+        --allow 'src/main/java/*' --allow-added 'src/test/*' --freeze 'src/main/java/db/migration/*' &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify
+
+  - id: enhancement
+    dependencies: [refactor, contract_change, change_request, impact_analysis]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: refactor
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node enhancement`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 10
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the service after the bug fix and the refactor. Build
+        idle expiry, following the impact analysis's enhancement tasks and the updated
+        contract.
+
+        - A redirect never waits for a write, and a link in use must not expire because
+          clicks were dropped or a write was late.
+        - Schema changes are new Flyway migrations, safe on existing data; never edit
+          an existing one.
+        - Links without idleExpiryDays behave as before.
+        - Control time in tests with the injected clock; don't sleep.
+
+        Add unit tests and Testcontainers integration tests. Keep OpenApiExportTest
+        writing target/openapi.json. Run `mvn -q -B verify` yourself and fix failures
+        before you finish; the gate runs it again.
+    exit_gate:
+      must_match: ['idleExpiryDays']
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/refactor .
+        --allow '*' --freeze 'src/main/resources/db/migration/*' --freeze 'src/main/java/db/migration/*' &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/openapi_coverage.py {inputs_dir}/contract_change/openapi.yaml target/openapi.json
+
+  # verification and docs_update run in parallel once the enhancement is merged.
+  - id: verification
+    dependencies: [enhancement, change_request, impact_analysis, contract_change]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: enhancement
+    review: pr
+    approval:
+      roles: [qa]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node verification`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 8
+    agent:
+      role: "QA & Verification Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the changed service. Verify it; don't change it. You
+        may only add or change files under src/test/, and write verification-report.md:
+        the gate fails if anything else changes.
+
+        - Every change requirement (CR-n) and every risk's mitigation (R-n) must be
+          named by at least one test, in its display name or a comment next to it. Add
+          the tests that are missing.
+        - Test upgrading a database that the released version filled with links, clicks
+          and idempotency records.
+        - Run the load tests (they're in a Maven profile the ordinary build leaves out)
+          and report the measured latencies against their targets, with the machine they
+          ran on. If one misses its target, say so plainly.
+        - Never use @Disabled, assumptions or empty tests to make the suite pass. If you
+          find a defect in the service, reply with STAGE-BLOCKED: followed by the
+          defect, where it is (file:line) and how to reproduce it.
+        - verification-report.md: what you tested, how each CR and R maps to tests, the
+          load-test results under "## Load tests", and the results of
+          `mvn -q -B verify`.
+    exit_gate:
+      required_files: [verification-report.md]
+      must_match: ['^##\s+Load tests']
+      must_not_match: ['@Disabled\b']
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/enhancement .
+        --allow 'src/test/*' --allow verification-report.md &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/change_request/changes/v1.1/change-request.md
+        --pattern 'CR-\d+' --in . --glob 'src/test/**/*.java' --what 'change requirements' &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/impact_analysis/changes/v1.1/impact-analysis.md
+        --pattern '\bR-\d+' --in . --glob 'src/test/**/*.java' --what 'risk mitigations'
+
+  - id: docs_update
+    dependencies: [enhancement, contract_change, impact_analysis]
+    artifact_dir: docs
+    include: ["**/*.md"]
+    max_retries: 2
+    agent:
+      role: "Technical Writer"
+      allowed_tools: ["Read", "Write", "Edit", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the released service's documentation. Update it for
+        version 1.1 from the code and the contract; change only what is out of date.
+
+        - README.md: idle expiry, with an example request and response; any new
+          configuration.
+        - operations.md: upgrading from the released version (migrations, their effect
+          on a large links table, order of deployment), rolling back, new metrics and
+          failure modes.
+        - CHANGELOG.md: version 1.1, with the fix, the refactor and the enhancement, and
+          what users will notice.
+        Describe what the code does, not what it was meant to do: check the code.
+    exit_gate:
+      required_files: [README.md, operations.md, CHANGELOG.md]
+      must_match: ['idleExpiryDays', '^##\s+.*(Upgrad|Rolling back|Rollback)']
+
+  - id: release_readiness
+    dependencies: [verification, docs_update]
+    artifact: changes/v1.1/release.json
+    requires_hitl: true
+    approval:
+      roles: [release-manager]
+      separate_from: [author]
+    max_retries: 1
+    entry_gate:
+      verification:
+        required_files: [verification-report.md]
+    agent:
+      role: "Release Governance Lead"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Decide whether version 1.1 is ready to release, from the verification report,
+        the service and the documentation. Reply with a JSON object:
+        {"ready": true|false, "checklist": [{"item": ..., "status": "pass"|"fail",
+        "evidence": ...}], "risks": [...], "rollback": "...", "known_limitations": [...]}.
+        The checklist covers at least: the reported bug is fixed for existing and new
+        links, build and tests, backward compatibility, migrations and upgrade,
+        requirement and risk traceability, load-test results, documentation. Set ready
+        to false if any item fails, and say why.
+    exit_gate:
+      must_match: ['"checklist"', '"rollback"', '"known_limitations"']
+      json_fields:
+        ready: true

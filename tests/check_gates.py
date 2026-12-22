@@ -144,6 +144,136 @@ check("U2 changing the code under test, or removing a file, fails", code == 1 an
 code, out = helper("unchanged_outside.py", tmp / "base", tmp / "work", "--allow", "src/test/**", "--allow", "src/main/**", "--allow", "pom.xml")
 check("U3 more --allow globs widen what may change", code == 0, out)
 
+refactor = ("--allow", "src/main/**", "--allow-added", "src/test/**", "--freeze", "src/main/db/**")
+tmp = Path(tempfile.mkdtemp())
+for root in ("base", "work"):
+    write(tmp / root / "src/main/A.java", "class A {}")
+    write(tmp / root / "src/main/db/V1.sql", "create")
+    write(tmp / root / "src/test/ATest.java", "class ATest {}")
+write(tmp / "work/src/main/A.java", "class A { int changed; }")
+write(tmp / "work/src/test/BTest.java", "class BTest {}")
+write(tmp / "work/src/main/db/V2.sql", "alter")
+code, out = helper("unchanged_outside.py", tmp / "base", tmp / "work", *refactor)
+check("U4 --allow-added and --freeze let new tests and migrations in", code == 0, out)
+write(tmp / "work/src/test/ATest.java", "class ATest { /* weaker */ }")
+write(tmp / "work/src/main/db/V1.sql", "edited")
+code, out = helper("unchanged_outside.py", tmp / "base", tmp / "work", *refactor)
+check("U5 editing an existing test or a released migration fails", code == 1 and "changed src/test/ATest.java" in out
+      and "changed src/main/db/V1.sql" in out and "2 change(s)" in out, out)
+
+# ---------------------------------------------------------------------------
+# C. cited_refs.py
+tmp = Path(tempfile.mkdtemp())
+write(tmp / "code/svc/A.java", "one\ntwo\nthree\n")
+write(tmp / "outside.txt", "x\n")
+doc = write(tmp / "impact.md", "See `svc/A.java:2` and svc/A.java:1-3 at http://localhost:8080 since 10:30.")
+code, out = helper("cited_refs.py", doc, tmp / "code", "--min", "2")
+check("C1 real references pass; URLs and times aren't references", code == 0 and "all 2" in out, out)
+code, out = helper("cited_refs.py", doc, tmp / "code", "--min", "3")
+check("C2 too few references fail", code == 1 and "only 2" in out, out)
+write(doc, "`svc/A.java:4`, `svc/Gone.java:1`, `../outside.txt:1`, `svc/A.java:3-2`")
+code, out = helper("cited_refs.py", doc, tmp / "code")
+check("C3 lines past the end, missing files and files outside the root fail", code == 1 and "4 of 4" in out and "has 3 lines" in out, out)
+
+# ---------------------------------------------------------------------------
+# B. fails_on_baseline.py, with a stand-in for Maven that writes a JUnit report
+tmp = Path(tempfile.mkdtemp())
+write(tmp / "mvn.py", """
+    import sys, pathlib
+    code = pathlib.Path('src/Code.txt').read_text().strip()
+    out = pathlib.Path('target/surefire-reports'); out.mkdir(parents=True)
+    body = ''
+    for name in sys.argv[1].split(','):
+        want = pathlib.Path(f'test/{name}.java').read_text().strip()
+        if want == 'nocompile':
+            sys.exit('COMPILATION ERROR')
+        inner = '<error/>' if want == 'crash' else '' if want == code else '<failure/>'
+        body += f'<testcase classname="x.{name}" name="t">{inner}</testcase>'
+    (out / 'TEST-x.xml').write_text(f'<testsuite>{body}</testsuite>')
+""")
+write(tmp / "base/src/Code.txt", "buggy")
+write(tmp / "work/src/Code.txt", "fixed")
+(tmp / "base/src/Code.txt").chmod(0o444)
+command = ("--command", f"{sys.executable} {tmp / 'mvn.py'} {{classes}}")
+
+
+def on_baseline(text):
+    write(tmp / "work/test/LinkRegressionTest.java", text)
+    return helper("fails_on_baseline.py", tmp / "base", tmp / "work", "--tests", "test/*RegressionTest.java", *command)
+
+
+code, out = on_baseline("fixed")
+check("B1 a test that fails without the fix is accepted", code == 0 and "LinkRegressionTest.t" in out, out)
+code, out = on_baseline("buggy")
+check("B2 one that passes without the fix isn't", code == 1 and "don't demonstrate" in out, out)
+code, out = on_baseline("nocompile")
+check("B3 nor one that doesn't compile without it", code == 1 and "didn't run" in out and "COMPILATION ERROR" in out, out)
+code, out = on_baseline("crash")
+check("B4 nor one that crashes", code == 1 and "crash" in out, out)
+code, out = helper("fails_on_baseline.py", tmp / "base", tmp / "work", "--tests", "test/*Nope.java", *command)
+check("B5 no matching tests fails", code == 1 and "no regression tests" in out, out)
+check("B6 the baseline itself isn't touched", not (tmp / "base/test").exists() and not (tmp / "base/target").exists())
+
+# ---------------------------------------------------------------------------
+# K. openapi_compat.py
+import copy
+tmp = Path(tempfile.mkdtemp())
+OLD = {
+    "openapi": "3.1.0",
+    "paths": {
+        "/links": {"post": {
+            "parameters": [{"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 255}}],
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Create"}}}},
+            "responses": {"201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Link"}}}}, "400": {}},
+        }},
+        "/links/{code}": {"get": {
+            "parameters": [{"name": "code", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Link"}}}}},
+        }},
+    },
+    "components": {"schemas": {
+        "Create": {"type": "object", "required": ["url"], "properties": {"url": {"type": "string", "maxLength": 2048}, "alias": {"type": "string"}}},
+        "Link": {"type": "object", "required": ["code"], "properties": {"code": {"type": "string"}, "expiresAt": {"type": ["string", "null"]}}},
+    }},
+}
+
+
+def compat(edit):
+    new = copy.deepcopy(OLD)
+    edit(new)
+    return helper("openapi_compat.py", write(tmp / "old.yaml", json.dumps(OLD)), write(tmp / "new.yaml", json.dumps(new)))
+
+
+def additive(d):
+    d["components"]["schemas"]["Create"]["properties"]["idleExpiryDays"] = {"type": "integer", "minimum": 1}
+    d["components"]["schemas"]["Link"]["properties"]["idleExpiryDays"] = {"type": ["integer", "null"]}
+    d["paths"]["/links"]["post"]["responses"]["422"] = {}
+    d["paths"]["/health"] = {"get": {"responses": {"200": {}}}}
+    item = d["paths"].pop("/links/{code}")
+    item["get"]["parameters"][0]["name"] = "id"
+    d["paths"]["/links/{id}"] = item
+
+
+code, out = compat(additive)
+check("K1 optional inputs, new fields, errors and operations, and a renamed path parameter are compatible", code == 0 and "GET /health" in out, out)
+schemas = lambda d: d["components"]["schemas"]
+post = lambda d: d["paths"]["/links"]["post"]
+for label, edit, want in [
+    ("K2 a removed operation", lambda d: d["paths"].pop("/links/{code}"), "GET /links/{}: removed"),
+    ("K3 a new required field", lambda d: schemas(d)["Create"]["required"].append("alias"), "body.alias: now required"),
+    ("K4 a tighter limit", lambda d: schemas(d)["Create"]["properties"]["url"].update(maxLength=100), "maxLength is tighter"),
+    ("K5 a removed response field", lambda d: schemas(d)["Link"]["properties"].pop("expiresAt"), "201.expiresAt: removed"),
+    ("K6 a response field that may now be null", lambda d: schemas(d)["Link"]["properties"]["code"].update(type=["string", "null"]), "may now be null"),
+    ("K7 a response field no longer always there", lambda d: schemas(d)["Link"].update(required=[]), "no longer always present"),
+    ("K8 a removed success status", lambda d: post(d)["responses"].pop("201"), "201: response removed"),
+    ("K9 a header that becomes required", lambda d: post(d)["parameters"][0].update(required=True), "Idempotency-Key: now required"),
+    ("K10 a changed request type", lambda d: schemas(d)["Create"]["properties"]["alias"].update(type="integer"), "no longer accepts string"),
+]:
+    code, out = compat(edit)
+    check(f"{label} breaks clients", code == 1 and want in out, out)
+code, out = helper("openapi_compat.py", tmp / "nope.yaml", tmp / "new.yaml")
+check("K11 an unreadable contract is bad input", code == 2, (code, out))
+
 # ---------------------------------------------------------------------------
 # P. {workflow_dir} and {inputs_dir} in exit gates; R. requires
 class Exec:
@@ -313,6 +443,21 @@ finally:
     os.chdir(here)
 check("W1 gates and agents find their files with a relative workspace path", state == "COMPLETED" and len(roots) == 2,
       (state, [store.get_node("r", n).last_error for n in "ab"]))
+
+# ---------------------------------------------------------------------------
+# F. The brownfield workflow loads, with the shape its plan describes
+from orchestrator.loader import load_baseline, load_people
+wf = ROOT / "workflows" / "urlshortener-brownfield.yaml"
+stages, _, guard = load_workflow_from_yaml(str(wf), Path(tempfile.mkdtemp()))
+eng = OrchestrationEngine(StateStore(":memory:"), stages, None, guard, workspace_dir=Path(tempfile.mkdtemp()),
+                          forge=object(), people=load_people(str(wf)), baseline=load_baseline(str(wf)))
+line = [s.node_id for s in stages if s.artifact_dir == "service"]
+check("F1 the code stages build on one folder in turn, each as a PR", line == ["bugfix", "refactor", "enhancement", "verification"]
+      and all(eng.stages[n].review == "pr" for n in line), line)
+check("F2 the contract changes in parallel with the fix", "bugfix" not in eng._ancestors("contract_change")
+      and "contract_change" not in eng._ancestors("bugfix") and "contract_change" in eng.stages["enhancement"].dependencies)
+check("F3 stages whose gates read the baseline ask for it", all(
+    eng.stages[n].baseline for n in ("change_request", "impact_analysis", "contract_change", "bugfix")))
 
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)

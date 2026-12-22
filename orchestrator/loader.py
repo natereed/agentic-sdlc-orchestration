@@ -171,6 +171,9 @@ def load_workflow_from_yaml(
                 raise ValueError(f"Stage '{nid}': extends '{extends}' must also be listed in dependencies")
             if extends in seed_from:
                 raise ValueError(f"Stage '{nid}': a stage can't both extend '{extends}' and seed from it")
+        baseline = item.get("baseline", False)
+        if not isinstance(baseline, bool):
+            raise ValueError(f"Stage '{nid}': baseline must be true or false, not {baseline!r}")
         review = item.get("review")
         if review not in (None, "pr"):
             raise ValueError(f"Stage '{nid}': review must be 'pr' (or omitted), not {review!r}")
@@ -196,9 +199,9 @@ def load_workflow_from_yaml(
         # Upstream artifacts are passed as file paths, so a stage with dependencies
         # must be able to read them. (An empty list means Claude's default tools.)
         tools = agent_configs[nid].get("allowed_tools", [])
-        if executor == "agent" and item.get("dependencies") and tools and "Read" not in tools:
+        if executor == "agent" and (item.get("dependencies") or baseline) and tools and "Read" not in tools:
             raise ValueError(
-                f"Stage '{nid}' has dependencies but its allowed_tools lack 'Read', "
+                f"Stage '{nid}' has {'dependencies' if item.get('dependencies') else 'a baseline'} but its allowed_tools lack 'Read', "
                 f"so it couldn't open its upstream files"
             )
 
@@ -265,6 +268,7 @@ def load_workflow_from_yaml(
                 include=include,
                 seed_from=seed_from,
                 extends=extends,
+                baseline=baseline,
                 requires_hitl=item.get("requires_hitl", False),
                 review="pr" if executor == "human" else review,
                 executor=executor,
@@ -510,6 +514,34 @@ def make_entry_gate(
 
 
 REVIEW_DEFAULTS = {"forge": "local", "remote": "origin", "max_rounds": 3, "blocked_issues": True}
+
+
+def load_baseline(yaml_path: str) -> Optional[dict]:
+    """The workflow's `baseline:`, for runs that change an existing codebase.
+
+    workflow:
+      baseline:
+        paths: [service, openapi.yaml]   # files or folders in the run's repository
+        ref: v1.0                        # tag or commit; default: HEAD at the run's first start
+    """
+    raw = (yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {}).get("workflow", {}).get("baseline")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("workflow.baseline must be a mapping with 'paths' (and optionally 'ref')")
+    unknown = sorted(set(raw) - {"paths", "ref"})
+    if unknown:
+        raise ValueError(f"workflow.baseline: unknown settings {unknown}; use paths, ref")
+    paths = raw.get("paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip("/") for p in paths):
+        raise ValueError("workflow.baseline.paths must list files or folders in the run's repository")
+    for p in paths:
+        if Path(p).is_absolute() or ".." in Path(p).parts or Path(p) == Path("."):
+            raise ValueError(f"workflow.baseline.paths: '{p}' must be inside the run's repository")
+    ref = raw.get("ref")
+    if ref is not None and (not isinstance(ref, str) or not ref or ref.startswith("-")):
+        raise ValueError(f"workflow.baseline.ref must be a tag or commit, not {ref!r}")
+    return {"paths": [p.strip("/") for p in paths], "ref": ref}
 
 
 def load_people(yaml_path: str) -> People:

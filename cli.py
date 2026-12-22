@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 import yaml
 
 from orchestrator.engine import (
+    BASELINE_ID,
     REQUEST_FILENAME,
     REQUEST_ID,
     OrchestrationEngine,
@@ -26,7 +27,7 @@ from orchestrator.engine import (
 )
 from orchestrator.forge import APPROVED, CHANGES_REQUESTED, COMMENTED, LocalForge, make_forge
 from orchestrator.gitrepo import RunRepo
-from orchestrator.loader import load_limits, load_people, load_review_config, load_workflow_from_yaml
+from orchestrator.loader import load_baseline, load_limits, load_people, load_review_config, load_workflow_from_yaml
 from orchestrator.state import StateStore
 
 WORKSPACE_DIR = Path(".orchestrator/workspace")
@@ -58,7 +59,8 @@ def describe_upstream(upstream_ctx: Dict[str, UpstreamArtifact]) -> str:
         "included here: use the Read tool on the files you need.",
     ]
     for dep in upstream_ctx.values():
-        lines.append(f"- {dep.node_id}: {dep.root}/")
+        note = " (the existing code this run changes, as it was when the run started)" if dep.node_id == BASELINE_ID else ""
+        lines.append(f"- {dep.node_id}: {dep.root}/{note}")
         if not dep.files:
             lines.append("  (no output)")
         for rel in dep.files[:MAX_LISTED_FILES]:
@@ -370,6 +372,7 @@ def build_engine(store: StateStore, workflow_path: str, run_id: str, live: bool)
         store, stages, executor, policy_guard, workspace_dir=run_dir,
         forge=forge, max_review_rounds=review["max_rounds"], blocked_issues=review["blocked_issues"],
         max_run_cost_usd=limits["max_cost_usd"], people=load_people(workflow_path),
+        baseline=load_baseline(workflow_path),
     )
     return engine, stages
 

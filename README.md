@@ -64,12 +64,12 @@ Without `--live`, stages are executed by `SimulatedClaudeExecutor`, which return
 ### Tests
 
 ```bash
-uv run python tests/run_all.py              # every check script, with a pass/fail line each
+uv run python tests/run_all.py              # every check script, up to 4 at once (-j 1: one at a time)
 uv run python tests/run_all.py pr approvals # just check_pr.py and check_approvals.py
 uv run python tests/check_limits.py         # one script, with every check it makes
 ```
 
-Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per check and ends with `ALL PASS`; `run_all.py` exits 1 if any fails. They need no network or API access: agents are stand-in executors, and the GitHub and `claude` CLIs are stand-in scripts. Each builds its own temporary workspaces and state databases, so `.orchestrator/` is left alone. A full run takes about three minutes.
+Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per check and ends with `ALL PASS`; `run_all.py` exits 1 if any fails. They need no network or API access: agents are stand-in executors, and the GitHub and `claude` CLIs are stand-in scripts. Each builds its own temporary workspaces and state databases, so `.orchestrator/` is left alone. A full run takes a minute or two.
 
 | Script | Covers |
 |---|---|
@@ -85,7 +85,8 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_approvals.py` | Approval roles, approver counts and separation of duties, including the CLI (#16) |
 | `check_audit.py` | The hash chain and its git anchors against each kind of tampering, concurrent writers, old databases; the metrics and `audit`/`metrics` commands |
 | `check_extends.py` | `extends` lines: loading rules, each stage's own version, re-runs, developers' commits, rollback limits, a reviewed middle stage |
-| `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, the gate helpers in `workflows/gates/`, and `urlshortener.yaml`'s contract and documentation gates |
+| `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, the gate helpers in `workflows/gates/`, relative workspace paths, `urlshortener.yaml`'s contract and documentation gates, and that `urlshortener-brownfield.yaml` loads |
+| `check_baseline.py` | Runs on an existing codebase: recording the starting commit, the read-only `baseline` input, earlier history not counted as outside changes or authorship, unusable starting points |
 
 ---
 
@@ -543,16 +544,20 @@ workflow:
       app_id: 123456                # or client_id: Iv23li...
       private_key: ~/.config/sdlc-orchestrator/app.pem   # outside any repository
       installation_id: 7654321      # optional: looked up from the repository
+  baseline:                         # only for runs that change an existing codebase (below)
+    paths: [service, openapi.yaml]  # files or folders in the run's repository
+    ref: v1.0                       # tag or commit (default: HEAD at the run's first start)
   people:                           # who may approve gated stages (#16)
     ana: {roles: [architect], emails: [ana@example.com], github: ana-gh}
 
 stages:
-  - id: testing                     # "request" is reserved
+  - id: testing                     # "request" and "baseline" are reserved
     dependencies: [implementation]
     artifact_dir: qa                # or  artifact: some_file.md   (exactly one)
     include: ["**/*", "!target/**"] # folder stages: which files count (default **/*); "!" leaves files out
     seed_from: [implementation]     # folder stages: read-only copies of these dependencies
     # extends: implementation       # folder stages: take over that stage's folder and build on it (below)
+    # baseline: true                # also give the stage the existing code, read-only (below)
     requires:                       # outside conditions checked before the stage starts (below)
       - check: "docker info"
         message: "Docker isn't running: start it, then rerun this stage"
@@ -691,6 +696,13 @@ exit_gate:
 - Stages that read an earlier stage of the line get that stage's version, not the folder.
 - A developer's commit to the folder belongs to the furthest stage along the line that has output (#12).
 - `rollback: {to: last_good}` doesn't restore a stage once a later stage of the line has built on it, since that would undo the later stage's work too; nor when an earlier stage of the line has changed since the good version.
+
+**`baseline`: changing an existing codebase.** Stages normally see only the request and other stages' outputs. With `workflow.baseline`, a run starts from code that's already there: clone the repository (with its tags) into `.orchestrator/workspace/<run-id>` before the first run, instead of `git init`. Then:
+
+- At its first start the run records the commit of `ref` (or `HEAD`) and the `paths` in the audit log (`BASELINE_RECORDED`). It keeps that starting point even if the tag moves or the workflow's `baseline` changes later. The run doesn't start if the workspace has no commits, or if the ref or a path is missing.
+- Stages with `baseline: true` get those files, as of that commit, as a read-only input named `baseline`, recorded in lineage like any other. Gates find it at `{inputs_dir}/baseline/`: to compare a contract with the released one, for example, or run a regression test on the code from before the fix.
+- A folder stage whose `artifact_dir` already exists starts from the files there.
+- Commits up to the baseline are history: they aren't reported as developers' changes (#12), and their authors aren't authors of this run's output for `separate_from` (#16).
 
 ---
 
@@ -847,5 +859,6 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `workflows/sdlc.yaml` | The SDLC workflow definition |
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
 | `workflows/urlshortener.yaml` | The greenfield URL shortener: Spring Boot and Postgres, built in three `extends` steps, on GitHub as the app's bot. Request in `workflows/requests/urlshortener-greenfield.md`; the operations its contract must have in `workflows/contracts/` |
-| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage, id tracing, changes outside allowed files, quiet build output |
+| `workflows/urlshortener-brownfield.yaml` | Version 1.1 of the URL shortener, starting from the released one: impact analysis, then a bug fix, a refactor and an enhancement as separate PRs. Request in `workflows/requests/urlshortener-brownfield.md`, plan in `docs/plans/brownfield-urlshortener.md` |
+| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage and backward compatibility, id tracing, code citations that resolve, regression tests that fail without the fix, changes outside allowed files, quiet build output |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |

@@ -210,6 +210,14 @@ class RunRepo:
         except GitError:
             return None
 
+    def has_path(self, ref: str, path: str) -> bool:
+        """Is path a file or folder in ref's tree?"""
+        try:
+            self._git("cat-file", "-e", f"{ref}:{path}")
+            return True
+        except GitError:
+            return False
+
     def set_branch(self, branch: str, start: str):
         """Points branch at start, creating it or resetting it (e.g. a leftover merged branch)."""
         self._git("branch", "-f", branch, start)

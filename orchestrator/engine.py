@@ -44,6 +44,9 @@ class StageSpec:
     # artifact_dir). The earlier stage's output is then its own accepted commit,
     # not the folder, which now holds the later stage's work.
     extends: Optional[str] = None
+    # Also give the stage the run's baseline: the existing code the run started from,
+    # as a read-only input named "baseline" (see OrchestrationEngine.baseline).
+    baseline: bool = False
     requires_hitl: bool = False
     # "pr": output goes to a branch and a pull request instead of straight to the
     # run's branch. Review replaces requires_hitl: approval merges it, and
@@ -97,6 +100,10 @@ class StageSpec:
 # it as their upstream artifact, under this id, as the file request.md.
 REQUEST_ID = "request"
 REQUEST_FILENAME = "request.md"
+
+# The existing code a run starts from (workflow.baseline), an input like the request:
+# stages with `baseline: true` get its files, as of the commit the run started at.
+BASELINE_ID = "baseline"
 
 # An agent that can't do its stage replies with this line instead of a deliverable.
 # A blocked stage fails at once: retrying won't supply a missing input.
@@ -206,6 +213,7 @@ class OrchestrationEngine:
         max_run_cost_usd: Optional[float] = None,
         poll_interval: float = 1.0,
         people: Optional[People] = None,
+        baseline: Optional[dict] = None,
     ):
         self.store = store
         self.stages: Dict[str, StageSpec] = {s.node_id: s for s in stages}
@@ -234,7 +242,13 @@ class OrchestrationEngine:
         self.poll_interval = poll_interval
         # Who's who, for approval roles and separation of duties.
         self.people = people or People()
+        # {"paths": [...], "ref": tag/commit or None}: the run changes an existing codebase.
+        # The commit is fixed at the run's first start (BASELINE_RECORDED).
+        self.baseline = baseline
         self._validate_dag()
+        wants_baseline = [s.node_id for s in stages if s.baseline]
+        if wants_baseline and not baseline:
+            raise ValueError(f"Stages {wants_baseline} use baseline: true, which needs workflow.baseline")
         gated = [s.node_id for s in stages if s.approval]
         if gated and not self.people.people:
             raise ValueError(f"Stages {gated} have approval rules, which need the workflow's people")
@@ -260,6 +274,8 @@ class OrchestrationEngine:
     def _validate_dag(self):
         if REQUEST_ID in self.stages:
             raise ValueError(f"'{REQUEST_ID}' is reserved for the run's request; rename that stage")
+        if BASELINE_ID in self.stages:
+            raise ValueError(f"'{BASELINE_ID}' is reserved for the run's starting code; rename that stage")
         visited: Set[str] = set()
         visiting: Set[str] = set()
 
@@ -290,6 +306,9 @@ class OrchestrationEngine:
         request_path = self.workspace_dir / REQUEST_FILENAME
         if request_path.exists():
             artifacts[REQUEST_ID] = request_path.read_text(encoding="utf-8")
+        baseline = self._baseline(run_id)
+        if baseline:
+            artifacts[BASELINE_ID] = self._baseline_text(baseline)
         for nid, spec in self.stages.items():
             if spec.artifact_dir:
                 bundle = bundle_dir(self._artifact_source(run_id, spec, pending), spec.include)
@@ -300,6 +319,40 @@ class OrchestrationEngine:
             if path.exists():
                 artifacts[nid] = path.read_text(encoding="utf-8")
         return artifacts
+
+    def _baseline(self, run_id: str) -> Optional[dict]:
+        """The run's recorded baseline ({"commit", "ref", "paths"}), or None.
+
+        Read from the audit chain rather than the workflow: a run keeps the starting
+        point it recorded, whatever the workflow or the repository's tags say later.
+        """
+        recorded = self.store.events_of(run_id, "BASELINE_RECORDED")
+        return recorded[0] if recorded else None
+
+    def _baseline_commit(self, run_id: str) -> Optional[str]:
+        baseline = self._baseline(run_id)
+        return baseline["commit"] if baseline else None
+
+    @staticmethod
+    def _baseline_text(baseline: dict) -> str:
+        """What stages hash as this input: the commit fixes the contents of its paths."""
+        return "\n".join([f"commit {baseline['commit']}", *baseline["paths"]])
+
+    def _record_baseline(self, run_id: str):
+        """At a run's first start, fixes the commit its existing code is read from."""
+        if not self.baseline or self._baseline(run_id):
+            return
+        ref = self.baseline.get("ref")
+        commit = self.repo.rev(ref) if ref else self.repo.head()
+        if commit is None:
+            raise ValueError(f"workflow.baseline.ref '{ref}' isn't in {self.workspace_dir}; fetch it (git fetch --tags)")
+        if not self.repo.is_ancestor(commit, "HEAD"):
+            raise ValueError(f"workflow.baseline.ref '{ref}' isn't part of the workspace branch's history")
+        paths = list(self.baseline["paths"])
+        missing = [p for p in paths if not self.repo.has_path(commit, p)]
+        if missing:
+            raise ValueError(f"workflow.baseline.paths {missing} don't exist at {commit[:10]}")
+        self.store.emit_event(run_id, "BASELINE_RECORDED", metadata={"commit": commit, "ref": ref, "paths": paths})
 
     def _artifact_source(self, run_id: str, spec: StageSpec, pending: Optional[NodeRecord] = None) -> Path:
         """The folder holding a folder stage's current output.
@@ -396,7 +449,10 @@ class OrchestrationEngine:
             if (spec.extends or nid in self.extended_by) and self._folder_holder(run_id, spec) != nid:
                 continue  # the folder holds a later stage's work: commits to it are that stage's
             rec = self.store.get_node(run_id, nid)
-            commits = self.repo.external_commits(rec.checkpoint_ref, [spec.artifact_ref])
+            # A stage with no accepted output yet: commits up to the baseline are the
+            # existing code's own history, not changes made during this run.
+            since = rec.checkpoint_ref or self._baseline_commit(run_id)
+            commits = self.repo.external_commits(since, [spec.artifact_ref])
             if not commits:
                 continue
             found = True
@@ -449,10 +505,10 @@ class OrchestrationEngine:
 
         # A changed request invalidates the stages that consumed it, and so everything after them.
         if REQUEST_ID in current_artifacts:
-            expected = self._input_hash({REQUEST_ID: current_artifacts[REQUEST_ID]})
             for nid, spec in self.stages.items():
                 if spec.dependencies:
                     continue
+                expected = self._live_input_hash(spec, current_artifacts)
                 rec = self.store.get_node(run_id, nid)
                 if rec.status in (
                     NodeStatus.COMPLETED, NodeStatus.AWAITING_APPROVAL, NodeStatus.AWAITING_HUMAN
@@ -584,6 +640,11 @@ class OrchestrationEngine:
         # No commits yet (with .git present, head() is this repo's, not an enclosing one's;
         # a GitHub workspace is git-init'ed by hand before its first run).
         fresh = not (self.workspace_dir / ".git").exists() or self.repo.head() is None
+        if fresh and self.baseline:
+            raise ValueError(
+                f"This workflow changes an existing codebase (workflow.baseline), but {self.workspace_dir} "
+                f"has no commits: clone the repository there first"
+            )
         # Each orchestrator commit records the audit chain's head (Orchestrator-Audit).
         anchor = functools.partial(self.store.chain_head, run_id)
         for repo in {id(r): r for r in (self.repo, getattr(self.forge, "repo", None)) if r}.values():
@@ -594,6 +655,9 @@ class OrchestrationEngine:
             self.store.emit_event(run_id, "REQUEST_COMMITTED", metadata={"commit": self.repo.head(), "by": requested_by})
         if self.forge:  # pull before committing, so local work lands on top of the forge's
             self.forge.sync_base(self.repo.current_branch())
+        self._record_baseline(run_id)  # before this run's own first commit
+        if self._baseline(run_id):
+            artifacts[BASELINE_ID] = self._baseline_text(self._baseline(run_id))
         self._commit_request(run_id, requested_by)
         self._publish_base()
         self._recover_interrupted(run_id)
@@ -658,10 +722,9 @@ class OrchestrationEngine:
         return hash_content(str({d: hash_content(txt) for d, txt in upstream_text.items()}))
 
     def _input_ids(self, spec: StageSpec, artifacts: Dict[str, str]) -> List[str]:
-        """A stage's inputs: its dependencies, or the request for a stage with none."""
-        if not spec.dependencies and REQUEST_ID in artifacts:
-            return [REQUEST_ID]
-        return list(spec.dependencies)
+        """A stage's inputs: its dependencies, or the request for a stage with none; then the baseline if it asks."""
+        ids = [REQUEST_ID] if not spec.dependencies and REQUEST_ID in artifacts else list(spec.dependencies)
+        return ids + ([BASELINE_ID] if spec.baseline else [])
 
     def _snapshot_inputs(
         self, run_id: str, input_ids: List[str], artifacts: Dict[str, str], inputs_dir: Path
@@ -680,6 +743,15 @@ class OrchestrationEngine:
                 (root / REQUEST_FILENAME).write_text(artifacts[REQUEST_ID], encoding="utf-8")
                 make_read_only(root)
                 upstream[dep_id] = UpstreamArtifact(dep_id, root, [REQUEST_FILENAME])
+                continue
+            if dep_id == BASELINE_ID:
+                baseline = self._baseline(run_id)
+                root.mkdir(parents=True, exist_ok=True)
+                for path in baseline["paths"]:
+                    self.repo.export(baseline["commit"], path, root)
+                make_read_only(root)
+                files = [p.relative_to(root).as_posix() for p in list_files(root, ["**/*"])]
+                upstream[dep_id] = UpstreamArtifact(dep_id, root, files)
                 continue
             dep = self.stages[dep_id]
             if dep.artifact_dir:
@@ -1739,6 +1811,9 @@ class OrchestrationEngine:
         """People disqualified by the stage's separate_from, and why; plus any party that can't be checked."""
         conflicts: Dict[str, str] = {}
         unverifiable: Optional[str] = None
+        # On an existing codebase, only this run's commits count: whoever wrote the
+        # code it started from isn't an author of its output.
+        baseline = self._baseline_commit(run_id)
 
         def add(identity: Optional[str], why: str):
             if identity:
@@ -1747,7 +1822,7 @@ class OrchestrationEngine:
         def authors(stage: StageSpec, head: str, label: str):
             nonlocal unverifiable
             try:
-                for c in self.repo.external_commits(None, [stage.artifact_ref], head=head):
+                for c in self.repo.external_commits(baseline, [stage.artifact_ref], head=head):
                     add(c.author_email, f"committed {c.sha[:10]} to {label}")
             except GitError as err:
                 unverifiable = unverifiable or f"can't check who committed to {label}: {err}"
@@ -1759,7 +1834,10 @@ class OrchestrationEngine:
                 # Every version of request.md: the orchestrator commits what the CLI saved
                 # (and records who for); anyone else's commit is its own author's.
                 saved_by = {m.get("commit"): m.get("by") for m in self.store.events_of(run_id, "REQUEST_COMMITTED")}
-                for commit, stage in self.repo.log("HEAD", [REQUEST_FILENAME]):
+                history = self.repo.log(f"{baseline}..HEAD" if baseline else "HEAD", [REQUEST_FILENAME])
+                if not history:
+                    unverifiable = unverifiable or "this run has no committed request.md, so the requester can't be ruled out"
+                for commit, stage in history:
                     if not stage:  # no Orchestrator-Stage trailer: someone's own commit
                         add(commit.author_email, f"changed the run's request ({commit.sha[:10]})")
                     elif stage not in (REQUEST_ID, "workspace"):
@@ -1831,7 +1909,10 @@ class OrchestrationEngine:
     def _inputs_list(self, spec: StageSpec, input_ids: List[str]) -> str:
         lines = []
         for dep_id in input_ids:
-            ref = REQUEST_FILENAME if dep_id == REQUEST_ID else self.stages[dep_id].artifact_ref
+            if dep_id == BASELINE_ID:
+                ref = "the existing code at the run's baseline commit"
+            else:
+                ref = REQUEST_FILENAME if dep_id == REQUEST_ID else self.stages[dep_id].artifact_ref
             lines.append(f"- `{dep_id}`: `{ref}`")
         return "\n".join(lines) or "- (none)"
 
