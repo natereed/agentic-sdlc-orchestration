@@ -191,8 +191,8 @@ async def live_claude_executor(
         f"est_cost_usd={payload.get('total_cost_usd', 'n/a')})"
     )
     if spec.artifact_dir:
-        # For folder stages the reply is a change summary, not the artifact.
-        rationale += f"\nSummary: {result_text.strip()[:1000]}"
+        # For folder stages the reply is a change summary, not the artifact. Keep all of it: reviewers read it.
+        rationale += f"\nSummary: {result_text.strip()}"
     return result_text, rationale, {"cost_usd": cost}
 
 

@@ -163,6 +163,18 @@ def failure_cause(err: Exception) -> str:
     return "other"
 
 
+# GitHub refuses PR descriptions and comments over 65,536 characters; this leaves room for the text around a summary.
+MAX_SUMMARY_CHARS = 60_000
+
+
+def fit_summary(text: str) -> str:
+    """An agent's summary for a PR: whole, unless GitHub would refuse it, and then it says that it was cut."""
+    text = text.strip()
+    if len(text) <= MAX_SUMMARY_CHARS:
+        return text
+    return f"{text[:MAX_SUMMARY_CHARS]}\n\n_(Cut to fit GitHub's limit: {len(text):,} characters in all.)_"
+
+
 class ApprovalRefused(RuntimeError):
     """The approver lacks the gate's role, or is disqualified by separation of duties."""
 
@@ -1575,7 +1587,7 @@ class OrchestrationEngine:
             event = "PR_OPENED"
         else:
             note = "" if changed else "\n\n(This revision made no changes.)"
-            self.forge.comment(pr.number, f"Revision from attempt {attempt}:\n\n{rationale}{note}")
+            self.forge.comment(pr.number, f"Revision from attempt {attempt}:\n\n{fit_summary(rationale)}{note}")
             pr.head_sha = head
             event = "PR_UPDATED"
         self.forge.set_check(pr.number, head, True, f"Exit gate passed on attempt {attempt}")
@@ -1599,7 +1611,7 @@ class OrchestrationEngine:
         return (
             f"Stage `{spec.node_id}` of run `{run_id}`, attempt {attempt}. Artifact: `{spec.artifact_ref}`.\n\n"
             f"Built from these inputs (output hashes):\n{inputs}\n\n"
-            f"## Agent summary\n\n{rationale.strip()[:4000]}\n\n"
+            f"## Agent summary\n\n{fit_summary(rationale)}\n\n"
             f"---\n"
             f"- **Approve** to merge. The orchestrator merges on its next round and continues the run.\n"
             f"- **Request changes** to send your review to the agent, which pushes a revision here "

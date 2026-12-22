@@ -206,6 +206,33 @@ check("H1 PR updated with the passing retry", node(store, "impl").status == Node
       and len(events(store, "PR_UPDATED")) == 1)
 
 
+# K. The agent's summary reaches reviewers whole; one too long for GitHub says that it was cut.
+class LongExec(Exec):
+    size = 9_000
+
+    async def __call__(self, spec, ctx, feedback, staging):
+        reply, _ = await super().__call__(spec, ctx, feedback, staging)
+        return reply, "s" * self.size + " END-OF-SUMMARY"
+
+
+for size, whole in ((9_000, True), (200_000, False)):
+    ws, store, forge, ex, eng = setup()
+    eng.executor = LongExec()
+    eng.executor.size = size
+    run(eng)
+    forge.submit_review(1, "rita@example.com", CHANGES_REQUESTED, "bump it")
+    run(eng)
+    posts = {"PR body": forge.get(1)["body"],
+             "revision comment": [a["body"] for a in forge.activity(1) if "Revision from attempt" in (a["body"] or "")][-1]}
+    for name, text in posts.items():
+        if whole:
+            check(f"K1 {name} has the whole summary", "END-OF-SUMMARY" in text, len(text))
+        else:
+            check(f"K2 {name} fits GitHub's limit and says it was cut",
+                  len(text) <= 65_536 and "Cut to fit" in text, (len(text), text[-200:]))
+    check(f"K the PR body keeps its instructions ({size})", "**Close** the PR" in posts["PR body"])
+
+
 # J. A merge commit made by a person (as GitHub would) isn't reported as an external change.
 ws, store, forge, ex, eng = setup()
 run(eng)

@@ -129,4 +129,11 @@ r = live({"is_error": False, "result": long_doc, "total_cost_usd": 0.2})
 check("U6 a deliverable that mentions the phrase is not a limit",
       isinstance(r, tuple) and r[0] == long_doc and "est_cost_usd=0.2" in r[1], r if not isinstance(r, tuple) else r[1])
 
+# U7. A folder stage's reply is its change summary: reviewers get all of it.
+spec = StageSpec("a", artifact_dir="src")
+summary = "Built it.\n\n" + "- detail\n" * 600 + "\n**Choices to review:** the last line"
+r = live({"is_error": False, "result": summary, "total_cost_usd": 0.2})
+check("U7 a folder stage's summary is kept whole", isinstance(r, tuple) and r[1].endswith(summary),
+      r if not isinstance(r, tuple) else (len(r[1]), r[1][-80:]))
+
 print("\nALL PASS" if not failures else f"\n{len(failures)} FAILED: {failures}")
