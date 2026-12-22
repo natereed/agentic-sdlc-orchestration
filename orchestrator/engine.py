@@ -213,7 +213,8 @@ class OrchestrationEngine:
         self.extended_by: Dict[str, str] = {s.extends: s.node_id for s in stages if s.extends}
         self.executor = executor
         self.policy_guard = policy_guard
-        self.workspace_dir = Path(workspace_dir)
+        # Absolute: agents and gates run inside a stage's folder, where a relative path would point elsewhere.
+        self.workspace_dir = Path(workspace_dir).resolve()
         # Every accepted output is a commit; other commits are developers' changes.
         self.repo = RunRepo(self.workspace_dir)
         self.forge = forge

@@ -275,5 +275,44 @@ write(root / "work" / "README.md", readme + "GET /api/v1/links/{code}/stats\n")
 ok, msg = by["documentation"].exit_gate("documentation", bundle, root / "work")
 check("W3 with every path it passes", ok, msg)
 
+# ---------------------------------------------------------------------------
+# W. The CLI's workspace path is relative (.orchestrator/workspace/<run>), but gates and
+# agents run inside the stage's folder: the paths they're given must still work there.
+import os
+tmp = Path(tempfile.mkdtemp())
+write(tmp / "wf.yaml", """
+    stages:
+      - id: a
+        artifact: a.md
+        max_retries: 0
+      - id: b
+        dependencies: [a]
+        artifact: sub/b.md
+        max_retries: 0
+        exit_gate:
+          shell_check: "test -f {artifact_full_path} && test -f {inputs_dir}/a/a.md"
+""")
+write(tmp / "rel/ws/request.md", "do it")
+roots = []
+
+
+async def from_staging(spec, ctx, feedback, staging):
+    roots.extend(staging / dep.root for dep in ctx.values())  # as an agent working in staging resolves them
+    assert all((staging / dep.root / rel).is_file() for dep in ctx.values() for rel in dep.files), "inputs not found"
+    return "text", "r"
+
+
+here = os.getcwd()
+os.chdir(tmp)
+try:
+    ws = Path("rel/ws")
+    stages, _, guard = load_workflow_from_yaml("wf.yaml", ws)
+    store = StateStore("s.db")
+    state = asyncio.run(OrchestrationEngine(store, stages, from_staging, guard, workspace_dir=ws).run("r"))
+finally:
+    os.chdir(here)
+check("W1 gates and agents find their files with a relative workspace path", state == "COMPLETED" and len(roots) == 2,
+      (state, [store.get_node("r", n).last_error for n in "ab"]))
+
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)
