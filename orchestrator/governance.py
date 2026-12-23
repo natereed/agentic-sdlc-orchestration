@@ -27,6 +27,8 @@ PERSON_KEYS = ("roles", "emails", "github")
 SPECIAL_PARTIES = ("author", "requester")
 
 _EMAIL_RE = re.compile(r"<([^>]+)>\s*$")
+# The address GitHub gives an account for commits: "<id>+<login>@..." (or just the login).
+_NOREPLY_RE = re.compile(r"^(?:\d+\+)?([^@+]+)@users\.noreply\.github\.com$")
 
 
 def normalize(identity: str) -> str:
@@ -50,6 +52,7 @@ class People:
     def __init__(self, people: Optional[Dict[str, Person]] = None):
         self.people = people or {}
         self._index: Dict[str, Person] = {}
+        self._by_login = {normalize(login): p for p in self.people.values() for login in p.logins}
         for person in self.people.values():
             for name in {person.id, *person.emails, *person.logins}:
                 key = normalize(name)
@@ -84,7 +87,9 @@ class People:
         return {r for p in self.people.values() for r in p.roles}
 
     def resolve(self, identity: str) -> Optional[Person]:
-        return self._index.get(normalize(identity))
+        name = normalize(identity)
+        noreply = _NOREPLY_RE.match(name)
+        return self._index.get(name) or (self._by_login.get(noreply[1]) if noreply else None)
 
     def key(self, identity: str) -> str:
         """The person's id if they're listed, else the identity itself (normalized)."""

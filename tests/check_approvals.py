@@ -66,6 +66,24 @@ stages:
 """
 
 
+# ---------------------------------------------------------------------------
+# N. GitHub's no-reply addresses belong to the login in them
+from orchestrator.governance import People
+people = People.from_yaml({"workflow": {"people": {
+    "ana": {"roles": ["architect"], "github": "Ana-GH"},
+    "zed": {"roles": ["architect"], "github": "zed-gh"},
+    "old": {"roles": ["architect"]},
+    "bot": {"github": "helper[bot]"},
+}}})
+who = lambda identity: getattr(people.resolve(identity), "id", None)
+check("N1 a no-reply address with an id is that login's", who("Ana A <123+ana-gh@users.noreply.github.com>") == "ana")
+check("N2 so is the older form without an id", who("ana-gh@users.noreply.github.com") == "ana")
+check("N3 and an app's", who("9+helper[bot]@users.noreply.github.com") == "bot")
+check("N4 it's matched to logins only, not to people's ids", who("1+old@users.noreply.github.com") is None)
+check("N5 an unknown login, or a look-alike domain, is nobody", who("1+eve@users.noreply.github.com") is None
+      and who("1+ana-gh@users.noreply.github.com.evil.example") is None and who("1+ana-gh@noreply.example") is None)
+
+
 class Exec:
     def __init__(self):
         self.n = 0
