@@ -218,6 +218,11 @@ class StateStore:
                     (run_id, nid, NodeStatus.PENDING.value, now),
                 )
 
+    def node_ids(self, run_id: str) -> List[str]:
+        """The stages recorded for a run, which can differ from those now in its workflow."""
+        rows = self.conn.execute("SELECT node_id FROM node_states WHERE run_id = ? ORDER BY rowid", (run_id,))
+        return [r["node_id"] for r in rows]
+
     def get_node(self, run_id: str, node_id: str) -> NodeRecord:
         row = self.conn.execute(
             "SELECT * FROM node_states WHERE run_id = ? AND node_id = ?",

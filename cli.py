@@ -4,6 +4,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -424,6 +425,52 @@ def print_pr(forge: LocalForge, number: int, diff: bool):
     print(forge.diff(number, stat=not diff))
 
 
+def check_workflow(store: StateStore, run_id: str, given: Optional[str], changes_run: bool = False):
+    """Exits, with the command to use instead, if the run doesn't exist or belongs to another workflow file.
+
+    given is the --workflow option, or None if it was left out. A run doesn't record its workflow,
+    so this compares stage ids. A workflow may gain, lose or rename stages between runs, so a
+    difference alone isn't refused, except in a command that changes the run and relies on the
+    default: that would add another workflow's stages to the run, and could start them.
+    """
+    if not store.run_exists(run_id):
+        sys.exit(f"No run '{run_id}'. Runs: {', '.join(store.run_ids()) or 'none yet'}")
+
+    def stage_ids(path) -> set:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        return {item.get("id") for item in raw.get("stages", [])}
+
+    path = given or DEFAULT_WORKFLOW
+    recorded, listed = set(store.node_ids(run_id)), stage_ids(path)
+    renamed = bool(recorded - listed and listed - recorded)  # stages missing on both sides
+    if recorded == listed or not recorded:
+        return
+    fits = [p for p in sorted(Path(DEFAULT_WORKFLOW).parent.glob("*.yaml")) if stage_ids(p) == recorded]
+    if fits and (renamed or (changes_run and not given)):
+        commands = "\n".join(f"  {command_with_workflow(str(p))}" for p in fits)
+        sys.exit(f"Run '{run_id}' isn't a run of {path}: their stages differ. Use:\n{commands}")
+    if not renamed:
+        return
+    gone = f"this run has stages that aren't in {path}: {', '.join(sorted(recorded - listed))}"
+    if changes_run and not recorded & listed:
+        sys.exit(f"Refused: {gone}. They have no stage in common. Pass the run's own workflow with --workflow.")
+    if changes_run and not given:
+        sys.exit(f"Refused: {gone}. Pass the run's own workflow with --workflow. If you renamed or replaced "
+                 f"stages in {path}, confirm it:\n  {command_with_workflow(path)}")
+    print(f"\nWARNING: {gone}. If it belongs to another workflow, pass --workflow.")
+
+
+def command_with_workflow(path: str) -> str:
+    """The command being run, with this --workflow."""
+    words, argv = [], iter(sys.argv[1:])
+    for word in argv:
+        if word == "--workflow":
+            next(argv, None)
+        elif not word.startswith("--workflow="):
+            words.append(word)
+    return shlex.join(["python", "cli.py", *words, "--workflow", path])
+
+
 def print_status(
     store: StateStore, run_id: str, stages: List[StageSpec], max_cost_usd: Optional[float] = None,
     engine: Optional[OrchestrationEngine] = None,
@@ -440,7 +487,11 @@ def print_status(
         print(f"\nAgent usage: est. ${spent:.2f}{limit} (API-equivalent; not billed on a subscription plan)")
     print(f"\n{'STAGE':<20} {'STATUS':<20} {'ATTEMPTS':<10} {'OUTPUT_HASH':<18} {'COMMIT':<10}")
     print("-" * 82)
+    recorded = store.node_ids(run_id)
     for stage in stages:
+        if stage.node_id not in recorded:  # added to the workflow since the run last started
+            print(f"{stage.node_id:<20} {'NOT_STARTED':<20} {0:<10} {'-':<18} {'-':<10}")
+            continue
         rec = store.get_node(run_id, stage.node_id)
         commit = (rec.checkpoint_ref or "-")[:10]
         print(
@@ -813,7 +864,7 @@ def main():
     parser = argparse.ArgumentParser(description="Agentic SDLC Orchestration CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run", help="Start or resume a workflow run")
-    p_run.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    p_run.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
     p_run.add_argument("--run-id", default="run-001")
     p_run.add_argument("--live", action="store_true", help="Use real claude CLI instead of simulator")
     req = p_run.add_mutually_exclusive_group()
@@ -823,25 +874,25 @@ def main():
     p_run.add_argument("--requested-by", help="Who wrote the request (default: git config user.email); "
                        "recorded for separation of duties")
     p_app = sub.add_parser("approve", help="Approve a node paused at an HITL gate")
-    p_app.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    p_app.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
     p_app.add_argument("--run-id", default="run-001")
     p_app.add_argument("--node", required=True)
     p_app.add_argument("--approver", help="Who is approving (default: git config user.email)")
     p_app.add_argument("--live", action="store_true", help="Resume with real claude CLI instead of simulator")
     p_rerun = sub.add_parser("rerun", help="Re-run a stage and everything after it, then continue the run")
-    p_rerun.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    p_rerun.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
     p_rerun.add_argument("--run-id", default="run-001")
     p_rerun.add_argument("--node", required=True)
     p_rerun.add_argument("--live", action="store_true", help="Use real claude CLI instead of simulator")
     p_stat = sub.add_parser("status", help="Show current DAG node statuses")
-    p_stat.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    p_stat.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
     p_stat.add_argument("--run-id", default="run-001")
     p_pr = sub.add_parser("pr", help="Pull requests for review: pr stages (local forge)")
     pr_sub = p_pr.add_subparsers(dest="pr_cmd", required=True)
     for name, help_text in (("list", "List the run's pull requests"), ("show", "Show a PR's summary, activity and changes"),
                             ("review", "Review a PR, then continue the run"), ("close", "Close a PR without merging (fails its stage)")):
         sp = pr_sub.add_parser(name, help=help_text)
-        sp.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+        sp.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
         sp.add_argument("--run-id", default="run-001")
         if name != "list":
             sp.add_argument("--pr", type=int, required=True)
@@ -864,7 +915,7 @@ def main():
                             ("checkout", "Check out an assignment's branch to work on it"),
                             ("close", "Close a stage's issue (local forge): hands an assignment back")):
         sp = task_sub.add_parser(name, help=help_text)
-        sp.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+        sp.add_argument("--workflow", help=f"default: {DEFAULT_WORKFLOW}")
         sp.add_argument("--run-id", default="run-001")
         if name != "list":
             sp.add_argument("--node", required=True)
@@ -902,6 +953,9 @@ def main():
     )
     p_demo_people.add_argument("--workflow", default="workflows/sdlc-threat-model.yaml")
     args = parser.parse_args()
+    given = getattr(args, "workflow", None)  # None: --workflow was left out
+    if "workflow" in args and not given:
+        args.workflow = DEFAULT_WORKFLOW
     store = StateStore()
     if args.cmd == "demo":
         asyncio.run(run_demo(args.workflow))
@@ -930,9 +984,11 @@ def main():
             stop_file.touch()
             print("SAFE_STOP activated. Every run halts: running agent calls are cancelled within seconds.")
     elif args.cmd == "status":
+        check_workflow(store, args.run_id, given)
         engine, stages = build_engine(store, args.workflow, args.run_id, live=False)
         print_status(store, args.run_id, stages, engine.max_run_cost_usd, engine)
     elif args.cmd == "pr":
+        check_workflow(store, args.run_id, given, changes_run=args.pr_cmd in ("review", "close"))
         forge = local_forge(store, args.workflow, args.run_id)
         if args.pr_cmd == "list":
             print_prs(forge)
@@ -958,8 +1014,10 @@ def main():
         if args.task_cmd == "list":
             print_tasks(store, args.run_id)
         elif args.task_cmd == "checkout":
+            check_workflow(store, args.run_id, given, changes_run=True)
             checkout_task(store, args.workflow, args.run_id, args.node, args.path)
         else:
+            check_workflow(store, args.run_id, given, changes_run=args.task_cmd == "close")
             forge = local_forge(store, args.workflow, args.run_id)
             if args.task_cmd == "show":
                 print_task(forge, store, args.run_id, args.node)
@@ -993,6 +1051,8 @@ def main():
             print("\n".join(lines))
     elif args.cmd in ("run", "approve", "rerun"):
         run_dir = WORKSPACE_DIR / args.run_id
+        if args.cmd != "run" or store.run_exists(args.run_id):  # `run` also starts new runs
+            check_workflow(store, args.run_id, given, changes_run=True)
         engine, stages = build_engine(store, args.workflow, args.run_id, args.live)
         if args.cmd == "run":
             request = getattr(args, "request", None)

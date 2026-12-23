@@ -108,6 +108,7 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, the gate helpers in `workflows/gates/`, relative workspace paths, `urlshortener.yaml`'s contract and documentation gates, and that `urlshortener-brownfield.yaml` loads |
 | `check_baseline.py` | Runs on an existing codebase: recording the starting commit, the read-only `baseline` input, earlier history not counted as outside changes or authorship, unusable starting points |
 | `check_ambiguous.py` | Rehearses `urlshortener-ambiguous.yaml` up to the code, with its real gates: an incomplete decision, a choice that wasn't recommended, and a decision changed later |
+| `check_status.py` | `cli.py` commands with the wrong workflow or an unknown run, or after stages were added or renamed |
 
 ---
 
@@ -768,7 +769,7 @@ All three have been run live. What happened, including what failed, is written u
 | `demo` | Runs the simulated walkthrough. It resets `demo-sdlc-001` and `.orchestrator/demo_state.db` |
 | `demo-people` | Runs the case 3 walkthrough on `workflows/sdlc-threat-model.yaml`. It resets `demo-people-001` and `.orchestrator/demo_people_state.db` |
 
-`run`, `approve`, `rerun` and `status` also accept `--workflow PATH` (default `workflows/sdlc.yaml`). `run`, `approve` and `rerun` exit with status 1 if an artifact has uncommitted changes (#12).
+`run`, `approve`, `rerun`, `status`, `pr` and `task` also accept `--workflow PATH` (default `workflows/sdlc.yaml`). Pass it every time for a run of another workflow. If you leave it out, or name another run's workflow, the command stops before changing anything and prints the one to use. If you renamed a stage, pass `--workflow` to confirm it. `run`, `approve` and `rerun` exit with status 1 if an artifact has uncommitted changes (#12).
 
 ---
 
