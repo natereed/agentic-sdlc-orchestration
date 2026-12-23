@@ -177,6 +177,18 @@ check("A8 Dana's commits credited", authors == {"Dana Dev <dana@example.com>"}, 
 check("A8 approver on the merged head's row", rows[-1]["approved_by"] == "rita", [dict(r) for r in rows])
 check("A8 impl ran after design", "impl" in ex.calls)
 
+# 8b. A person's gate can read the stage's inputs, like an agent's.
+tmp3, ws3, store3, forge3, eng3, run3, _ = setup(HUMAN_YAML.replace(
+    "      must_match: ['^## Risks']\n",
+    "      shell_check: 'grep -q \"the spec\" {inputs_dir}/spec/SPEC.md && grep -q Risks {artifact_full_path}'\n"), AgentExec())
+run3()
+wt3 = tmp3 / "dana"
+git(ws3, "worktree", "add", "-q", str(wt3), branch)
+(wt3 / "DESIGN.md").write_text("# Design\n\n## Risks\n- none\n")
+git(wt3, "add", "DESIGN.md")
+git(wt3, "commit", "-qm", "Design")
+check("A8b a delivery's gate sees the stage's inputs", run3() == "AWAITING_APPROVAL", store3.get_node("r", "design").last_error)
+
 # 9. Closing an assignment fails the stage; rerun assigns it again.
 ex2 = AgentExec()
 tmp2, ws2, store2, forge2, eng2, run2, _ = setup(HUMAN_YAML, ex2)

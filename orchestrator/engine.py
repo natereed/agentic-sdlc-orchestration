@@ -2090,7 +2090,7 @@ class OrchestrationEngine:
     ):
         """Runs the stage's checks on a person's latest commit and posts the result."""
         nid = spec.node_id
-        ok, message, output = self._run_delivery_checks(spec, head)
+        ok, message, output = self._run_delivery_checks(run_id, spec, head)
         commit = self.repo.head_commit(head)
         task.checked_head = head
         self.store.upsert_task(task)
@@ -2130,11 +2130,12 @@ class OrchestrationEngine:
             self.store.emit_event(run_id, "DELIVERY_CHECKS_FAILED", nid, metadata=meta)
         self.store.upsert_node(rec)
 
-    def _run_delivery_checks(self, spec: StageSpec, head: str) -> tuple[bool, str, str]:
+    def _run_delivery_checks(self, run_id: str, spec: StageSpec, head: str) -> tuple[bool, str, str]:
         """The checks an agent's attempt gets (policy guard, exit gate), on a commit.
 
         The commit's files are laid out as the agent's working folder would be:
-        the stage's own files, plus seed_from dependencies' files beside them.
+        the stage's own files, plus seed_from dependencies' files beside them, and
+        read-only copies of the stage's current inputs for the gate ({inputs_dir}).
         Returns (ok, message, output).
         """
         root = self.workspace_dir / STAGING_DIRNAME / spec.node_id
@@ -2173,6 +2174,8 @@ class OrchestrationEngine:
             if not ok:
                 return False, f"Policy violation: {msg}", output
             if spec.exit_gate:
+                artifacts = self.load_artifacts(run_id)
+                self._snapshot_inputs(run_id, self._input_ids(spec, artifacts), artifacts, root / "inputs")
                 ok, msg = spec.exit_gate(spec.node_id, output, work)
                 if not ok:
                     return False, f"Exit gate failed: {msg}", output
