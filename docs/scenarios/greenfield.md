@@ -6,8 +6,8 @@ The orchestrator took [one request](../../workflows/requests/urlshortener-greenf
 running service: requirements, architecture, API contract, threat model, code, tests, documentation and a release
 decision. Agents did the work. A person approved the design, reviewed three pull requests and signed off the release.
 
-The service is Java 25, Spring Boot and PostgreSQL. It lives in a private repository, so its pull requests are
-named here by number, not linked. The follow-up is the [brownfield run](brownfield.md).
+The service is Java 25, Spring Boot and PostgreSQL. It lives in [its own repository](https://github.com/natereed/url-shortener-agentic/tree/greenfield-v1),
+where the pull requests named here can be read. The follow-up is the [brownfield run](brownfield.md).
 
 ## Result
 

@@ -1,7 +1,7 @@
 # Plan: an ambiguous request, "Make links safer"
 
-Status: approved, with the recommendations in section 7. The workflow and the changes in
-section 4 are built and tested; not yet run live. Covers the ambiguous scenario. It
+Status: done. Run live as `ambiguous-001` and released as version 1.2; see
+[what happened](../scenarios/ambiguous.md). Covers the ambiguous scenario. It
 starts from the brownfield release, tag `brownfield-v1` (version 1.1).
 
 ## 1. Goal

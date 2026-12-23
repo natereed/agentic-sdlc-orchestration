@@ -744,9 +744,9 @@ The greenfield and brownfield workflows are two passes through one product's lif
 
 In a team's real use there would be a workflow for each type of change: a new service, a feature, a bug fix, an urgent fix. An intake step would pick one from the request, for a person to confirm. The brownfield workflow bundles a fix, a refactor and a feature into one release to show all three.
 
-A third workflow, `urlshortener-ambiguous.yaml`, takes a request that doesn't say what it wants ("Make links safer."). An agent sets out what it could mean, a person decides in writing (`executor: human`), and every requirement after that must name the part of the decision it comes from. It hasn't been run live yet; see [its plan](docs/plans/ambiguous-urlshortener.md).
+A third workflow, `urlshortener-ambiguous.yaml`, takes a request that doesn't say what it wants ("Make links safer."). An agent sets out what it could mean, a person decides in writing (`executor: human`), and every requirement after that must name the part of the decision it comes from.
 
-The first two have been run live. What happened, including what failed, is written up for the [greenfield](docs/scenarios/greenfield.md) and [brownfield](docs/scenarios/brownfield.md) runs.
+All three have been run live. What happened, including what failed, is written up for the [greenfield](docs/scenarios/greenfield.md), [brownfield](docs/scenarios/brownfield.md) and [ambiguous](docs/scenarios/ambiguous.md) runs.
 
 ## CLI reference
 

@@ -10,7 +10,7 @@ Run `brownfield-001`, 2026-12-23. Started from the tag `greenfield-v1` and relea
 3. **Enhancement:** links can expire when nobody uses them.
 
 The bug wasn't planted. It came from a rule in the greenfield request, and the greenfield run had listed it as an open question. The
-service's repository is private, so its pull requests are named by number, not linked.
+pull requests named here are in [the service's repository](https://github.com/natereed/url-shortener-agentic/tree/brownfield-v1).
 
 ## Result
 
