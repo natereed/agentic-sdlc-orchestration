@@ -1094,7 +1094,7 @@ def print_metrics_all(m: dict):
 
 
 def print_audit_check(store: StateStore, run_id: str, repo: RunRepo) -> bool:
-    result = store.verify_audit(run_id, repo.audit_anchors())
+    result = store.verify_audit(run_id, repo.audit_anchors(run_id))
     ok = not result["problems"]
     verdict = "TAMPERING DETECTED" if not ok else "OK" if result["chained"] else "UNPROTECTED (no chained events)"
     print(f"{run_id}: {verdict}: {result['chained']} chained events, "

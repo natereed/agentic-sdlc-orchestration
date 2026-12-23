@@ -76,7 +76,7 @@ def run(eng, run_id="r"):
 
 
 def verify(store, ws, run_id="r"):
-    return store.verify_audit(run_id, RunRepo(ws).audit_anchors())
+    return store.verify_audit(run_id, RunRepo(ws).audit_anchors(run_id))
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +87,7 @@ eng.approve_node("r", "b", "someone")
 check("C0 run completes", run(eng) == "COMPLETED")
 res = verify(store, ws)
 check("C1 every event is chained and verifies", res["problems"] == [] and res["chained"] == res["events"] > 10, res)
-anchors = RunRepo(ws).audit_anchors()
+anchors = RunRepo(ws).audit_anchors("r")
 check("C1 orchestrator commits carry Orchestrator-Audit anchors", len(anchors) >= 2 and res["anchors_checked"] == len(anchors), anchors)
 head_seq = int(res["head"].split(":")[0])
 check("C1 seq runs 1..N", [r["seq"] for r in store.audit_rows("r")] == list(range(1, head_seq + 1)))

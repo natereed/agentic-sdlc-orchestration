@@ -164,17 +164,23 @@ class RunRepo:
             trailers += f"{AUDIT_TRAILER}: {anchor}\n"
         return f"{message}\n\n{trailers}"
 
-    def audit_anchors(self) -> List[Tuple[str, int, str]]:
-        """(commit, seq, hash) for every commit on any branch with an Orchestrator-Audit trailer."""
+    def audit_anchors(self, run_id: str) -> List[Tuple[str, int, str]]:
+        """(commit, seq, hash) for the run's commits, on any branch, with an Orchestrator-Audit trailer.
+
+        A run on an existing codebase also has the commits of the runs that built it, which anchor their own logs.
+        """
         if self.head() is None or not (self.root / ".git").exists():
             return []
-        out = self._git("log", "--all", f"--format=%H{_FIELD}%(trailers:key={AUDIT_TRAILER},valueonly,separator=%x2C){_RECORD}")
+        out = self._git("log", "--all", "--format=" + _FIELD.join([
+            "%H", *(f"%(trailers:key={key},valueonly,separator=%x2C)" for key in (RUN_TRAILER, AUDIT_TRAILER))]) + _RECORD)
         anchors = []
         for record in out.split(_RECORD):
             record = record.strip("\n")
             if not record or _FIELD not in record:
                 continue
-            sha, value = record.split(_FIELD)
+            sha, run, value = record.split(_FIELD)
+            if run.strip() != run_id:
+                continue
             for item in filter(None, (v.strip() for v in value.split(","))):
                 seq, _, digest = item.partition(":")
                 if seq.isdigit() and digest:

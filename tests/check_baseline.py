@@ -194,7 +194,28 @@ check("E1 a developer's commit during the run is still an outside change", len(k
 (ws / "request.md").write_text("change something else\n")
 run(eng, by="dana@example.com")
 check("E2 a changed request still re-runs the first stage", ex.calls.count("impact") == 2, ex.calls)
-check("E3 the audit chain verifies", not store.verify_audit("r", eng.repo.audit_anchors())["problems"])
+own = store.verify_audit("r", eng.repo.audit_anchors("r"))
+check("E3 the audit chain verifies", not own["problems"], own["problems"])
+
+# The run that built the released code left its own audit anchors in the history: they're not this run's.
+tmp = Path(tempfile.mkdtemp())
+ws = tmp / "ws"
+existing_repo(ws)
+(ws / "svc" / "A.java").write_text("class A { int released; }\n")
+git(ws, "commit", "-qam", f"build: accept attempt 1\n\nOrchestrator-Run: earlier\nOrchestrator-Stage: build\nOrchestrator-Audit: 91:{'ab' * 32}")
+git(ws, "tag", "-f", "-a", "v1", "-m", "release")
+(ws / "request.md").write_text("change it\n")
+store, ex, eng = engine(ws, tmp)
+run(eng, by="dana@example.com")
+res = store.verify_audit("r", eng.repo.audit_anchors("r"))
+check("E4 an earlier run's anchors aren't held against this run", res["problems"] == [] and res["anchors_checked"] >= 2, res)
+check("E4 the earlier run is still checked against its own", [a[1] for a in eng.repo.audit_anchors("earlier")] == [91],
+      eng.repo.audit_anchors("earlier"))
+last = max(seq for _, seq, _ in eng.repo.audit_anchors("r"))
+store.conn.execute("DELETE FROM audit_events WHERE run_id = 'r' AND seq >= ?", (last,))
+store.conn.commit()
+res = store.verify_audit("r", eng.repo.audit_anchors("r"))
+check("E5 removing this run's events is still caught", any("no longer in the log" in p for p in res["problems"]), res)
 
 # ---------------------------------------------------------------------------
 # A tag behind HEAD, and starting points that can't be used
