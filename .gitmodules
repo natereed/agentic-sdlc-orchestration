@@ -1,0 +1,3 @@
+[submodule "examples/url-shortener-agentic"]
+	path = examples/url-shortener-agentic
+	url = https://github.com/natereed/url-shortener-agentic.git

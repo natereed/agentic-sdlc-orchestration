@@ -61,6 +61,26 @@ uv run python cli.py approve --live --run-id my-run --node architecture --approv
 
 Without `--live`, stages are executed by `SimulatedClaudeExecutor`, which returns canned output for the stage IDs in `sdlc.yaml`.
 
+### The example it built
+
+[`examples/url-shortener-agentic`](examples/url-shortener-agentic) is the URL shortener built by the `urlshortener*.yaml` workflows. It's a git submodule: a separate repository, pinned here to one commit. The orchestrator runs without it. To get it too:
+
+```bash
+git clone --recurse-submodules https://github.com/natereed/agentic-sdlc-orchestration.git
+
+# or, in a clone you already have:
+git submodule update --init
+```
+
+Don't use the submodule as a run's workspace; use a separate clone.
+
+To pin a newer version:
+
+```bash
+git submodule update --remote examples/url-shortener-agentic
+git add examples/url-shortener-agentic    # then commit
+```
+
 ### Tests
 
 ```bash
@@ -884,5 +904,6 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `workflows/urlshortener.yaml` | The greenfield URL shortener: Spring Boot and Postgres, built in three `extends` steps, on GitHub as the app's bot. Request in `workflows/requests/urlshortener-greenfield.md`; the operations its contract must have in `workflows/contracts/` |
 | `workflows/urlshortener-brownfield.yaml` | Version 1.1 of the URL shortener, starting from the released one: impact analysis, then a bug fix, a refactor and an enhancement as separate PRs. Request in `workflows/requests/urlshortener-brownfield.md`, plan in `docs/plans/brownfield-urlshortener.md` |
 | `workflows/urlshortener-ambiguous.yaml` | Version 1.2 of the URL shortener, from a one-sentence request: options, a person's decision, then the change. Request in `workflows/requests/urlshortener-ambiguous.md`, plan in `docs/plans/ambiguous-urlshortener.md` |
+| `examples/url-shortener-agentic` | The URL shortener those three workflows built (a git submodule; see [The example it built](#the-example-it-built)) |
 | `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage and backward compatibility, id tracing, code citations that resolve, regression tests that fail without the fix, a compose file that starts, changes outside allowed files, quiet build output |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |
