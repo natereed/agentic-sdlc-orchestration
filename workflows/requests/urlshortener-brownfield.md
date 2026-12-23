@@ -45,6 +45,12 @@ expire if it isn't used.
 - A link that is in use must not expire because click events were dropped or a
   write was delayed. Say how the design ensures this, and what an instance crash
   can still lose.
+- Expiring a few minutes late is fine; expiring early is not. So keep it simple: a
+  link stops working a fixed grace period after its idle deadline (configurable,
+  10 minutes by default), which leaves time for late visits to be stored. Don't have
+  instances track each other or what the others have stored. Link details show the
+  deadline without the grace period. Accept, and document, that a link in use can
+  expire early if visits can't be stored for longer than the grace period.
 
 ## 4. Tests and documentation
 

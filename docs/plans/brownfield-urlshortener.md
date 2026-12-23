@@ -22,6 +22,11 @@ The request is `workflows/requests/urlshortener-brownfield.md`.
 4. **Tests and docs:** upgrade tests on existing data, the load tests that the
    greenfield gate leaves out, and updated documents.
 
+The first impact analysis met the enhancement's rules exactly, by having instances
+track what the others had stored and hold back uncertain visits. At the approval gate
+that was judged too much machinery for periods of 1 to 365 days. The request now asks
+for a fixed grace period instead, and accepts expiry a few minutes late.
+
 No defects were planted. If the bug can't be reproduced on `greenfield-v1`, use a
 defect found in review instead; planting one is the last resort, on its own branch
 and disclosed in the write-up.

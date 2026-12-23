@@ -287,6 +287,9 @@ stages:
         - Schema changes are new Flyway migrations, safe on existing data; never edit
           an existing one.
         - Links without idleExpiryDays behave as before.
+        - Bring the service in line with the whole updated contract, whichever stage the
+          impact analysis lists it under: its own copy of the contract, the API
+          annotations, and the version number everywhere it appears.
         - Control time in tests with the injected clock; don't sleep.
 
         Add unit tests and Testcontainers integration tests. Keep OpenApiExportTest
@@ -374,7 +377,9 @@ stages:
           on a large links table, order of deployment), rolling back, new metrics and
           failure modes.
         - CHANGELOG.md: version 1.1, with the fix, the refactor and the enhancement, and
-          what users will notice.
+          what users will notice. No stage edits the released requirements.md and
+          architecture.md, so also list each statement in them that 1.1 replaces, by its
+          id or section, with what holds now.
         Describe what the code does, not what it was meant to do: check the code.
     exit_gate:
       required_files: [README.md, operations.md, CHANGELOG.md]
