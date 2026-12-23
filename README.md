@@ -87,6 +87,7 @@ Each `tests/check_*.py` is a standalone script that prints `PASS`/`FAIL` per che
 | `check_extends.py` | `extends` lines: loading rules, each stage's own version, re-runs, developers' commits, rollback limits, a reviewed middle stage |
 | `check_gates.py` | `{inputs_dir}` and `{workflow_dir}`, `requires` checks, `!` include patterns, the gate helpers in `workflows/gates/`, relative workspace paths, `urlshortener.yaml`'s contract and documentation gates, and that `urlshortener-brownfield.yaml` loads |
 | `check_baseline.py` | Runs on an existing codebase: recording the starting commit, the read-only `baseline` input, earlier history not counted as outside changes or authorship, unusable starting points |
+| `check_ambiguous.py` | Rehearses `urlshortener-ambiguous.yaml` up to the code, with its real gates: an incomplete decision, a choice that wasn't recommended, and a decision changed later |
 
 ---
 
@@ -455,7 +456,7 @@ Before every round, it looks at the branch:
 
 | What happens | Engine |
 |---|---|
-| New commits on the branch | Runs the stage's policy guard and exit gate on the newest commit, laid out as an agent's working folder would be (including `seed_from` files). Opens the PR on the first delivery (or adopts one the person opened), posts the result as the `orchestrator/exit-gate` check and as a comment |
+| New commits on the branch | Runs the stage's policy guard and exit gate on the newest commit, laid out as an agent's working folder would be (including `seed_from` files, and the stage's inputs at `{inputs_dir}`). Opens the PR on the first delivery (or adopts one the person opened), posts the result as the `orchestrator/exit-gate` check and as a comment |
 | The checks pass | `AWAITING_APPROVAL` (`DELIVERY_CHECKS_PASSED`): the PR is reviewed as in #14 |
 | The checks fail | Stays `AWAITING_HUMAN` with the failure in `last_error` (`DELIVERY_CHECKS_FAILED`) |
 | A reviewer requests changes | The review is posted on the issue and the stage goes back to `AWAITING_HUMAN`. There's no round limit for people |
@@ -497,7 +498,7 @@ stages:
       separate_from: [author, requester, implementation, testing]
 ```
 
-**Engine:** an approver is matched to a person by id, any of their emails, or their GitHub login, so `ana`, `Ana <ana@example.com>` and `ana-gh` are the same person. Then, failing closed:
+**Engine:** an approver is matched to a person by id, any of their emails, or their GitHub login, so `ana`, `Ana <ana@example.com>` and `ana-gh` are the same person. A GitHub no-reply address (`123+ana-gh@users.noreply.github.com`) counts as the login in it. Then, failing closed:
 
 1. **Not listed:** refused. Someone who isn't in `people` can't be checked for conflicts.
 2. **No matching role:** refused.
@@ -674,6 +675,8 @@ Placeholders in `shell_check`:
 |---|---|
 | `openapi_coverage.py CONTRACT GENERATED [--only RE] [--exclude RE] [--strict]` | Every operation in the agreed contract is in the spec the service generates. Path parameter names may differ; `--only`/`--exclude` check part of the API; `--strict` also fails on operations the contract lacks |
 | `trace_ids.py --ids FILE --pattern RE --in DIR [--glob G ...]` | Every id in FILE (e.g. `FR-\d+` in requirements, `M-\d+` in a threat model) is referenced in some file under DIR, such as the tests. `FR-1` isn't found inside `FR-10` |
+| `decision_check.py options \| decision \| requirements DOC ...` | An ambiguous request was turned into options, a person's complete decision about each of them, and requirements that each name what in the decision they follow from |
+| `threats_kept.py OLD NEW [--min-new N]` | An updated threat model keeps every mitigation's id and text, or explains the change |
 | `compose_up.py --url URL` | Starts the folder's compose file under its own project name, waits for the URL to answer 200, then removes what it started |
 | `quiet.py [--tail N] -- CMD ...` | Runs CMD (e.g. `mvn -q -B verify`); on failure prints only its last N lines (default 80), so the retry feedback stays readable |
 | `unchanged_outside.py BASE WORK --allow G [--allow G ...]` | The stage changed only files matching the `--allow` globs, compared with BASE (e.g. a testing stage may add tests but not change the code under test) |
@@ -721,7 +724,9 @@ The greenfield and brownfield workflows are two passes through one product's lif
 
 In a team's real use there would be a workflow for each type of change: a new service, a feature, a bug fix, an urgent fix. An intake step would pick one from the request, for a person to confirm. The brownfield workflow bundles a fix, a refactor and a feature into one release to show all three.
 
-Both have been run live. What happened, including what failed, is written up for the [greenfield](docs/scenarios/greenfield.md) and [brownfield](docs/scenarios/brownfield.md) runs.
+A third workflow, `urlshortener-ambiguous.yaml`, takes a request that doesn't say what it wants ("Make links safer."). An agent sets out what it could mean, a person decides in writing (`executor: human`), and every requirement after that must name the part of the decision it comes from. It hasn't been run live yet; see [its plan](docs/plans/ambiguous-urlshortener.md).
+
+The first two have been run live. What happened, including what failed, is written up for the [greenfield](docs/scenarios/greenfield.md) and [brownfield](docs/scenarios/brownfield.md) runs.
 
 ## CLI reference
 
@@ -878,5 +883,6 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
 | `workflows/urlshortener.yaml` | The greenfield URL shortener: Spring Boot and Postgres, built in three `extends` steps, on GitHub as the app's bot. Request in `workflows/requests/urlshortener-greenfield.md`; the operations its contract must have in `workflows/contracts/` |
 | `workflows/urlshortener-brownfield.yaml` | Version 1.1 of the URL shortener, starting from the released one: impact analysis, then a bug fix, a refactor and an enhancement as separate PRs. Request in `workflows/requests/urlshortener-brownfield.md`, plan in `docs/plans/brownfield-urlshortener.md` |
+| `workflows/urlshortener-ambiguous.yaml` | Version 1.2 of the URL shortener, from a one-sentence request: options, a person's decision, then the change. Request in `workflows/requests/urlshortener-ambiguous.md`, plan in `docs/plans/ambiguous-urlshortener.md` |
 | `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage and backward compatibility, id tracing, code citations that resolve, regression tests that fail without the fix, a compose file that starts, changes outside allowed files, quiet build output |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |

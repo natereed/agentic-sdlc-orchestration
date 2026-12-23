@@ -526,5 +526,131 @@ check("F2 the contract changes in parallel with the fix", "bugfix" not in eng._a
 check("F3 stages whose gates read the baseline ask for it", all(
     eng.stages[n].baseline for n in ("change_request", "impact_analysis", "contract_change", "bugfix")))
 
+# ---------------------------------------------------------------------------
+# Q. decision_check.py: options, a person's decision, and requirements that follow from it
+tmp = Path(tempfile.mkdtemp())
+OPTIONS = """
+    # Options
+
+    ## Options
+
+    ### O-1: Block harmful sites
+    - **Protects:** visitors
+    ### O-2: Random codes
+    - **Protects:** owners
+    ### O-3: Preview page
+    - **Protects:** visitors
+
+    ## Recommendation
+
+    O-1, because it closes the largest risk.
+
+    ## Questions
+
+    - Q-1: What happens to existing links?
+    - Q-2: Who may block?
+"""
+DECISION = """
+    # Decision
+
+    ## Chosen
+
+    - O-2: only for new links
+
+    ## Not chosen
+
+    - O-1: later
+    - O-3: not needed
+
+    ## Answers
+
+    - Q-1: They keep working.
+    - Q-2: Nobody.
+
+    ## Success
+
+    A stranger can't list our links.
+"""
+REQS = """
+    # Requirements
+
+    - SR-1: New codes are random. (O-2)
+    - SR-2: Existing codes keep working. (Q-1)
+
+    ## Out of scope
+
+    - O-1 and O-3.
+"""
+opts = write(tmp / "options.md", OPTIONS)
+
+
+def q(label, mode, text, want, *args):
+    code, out = helper("decision_check.py", mode, write(tmp / "doc.md", text), *args)
+    check(label, code == (0 if want is None else 1) and (want is None or want in out), (code, out))
+
+
+q("Q1 three options, a recommendation and questions pass", "options", OPTIONS, None)
+q("Q2 two options are too few", "options", OPTIONS.replace("### O-3: Preview page", "Preview"), "at least 3")
+q("Q3 a repeated option is refused", "options", OPTIONS.replace("### O-3", "### O-2"), "O-2 is defined 2 times")
+q("Q4 the recommendation names an option that exists", "options", OPTIONS.replace("O-1, because", "O-9, because"), "Recommendation")
+q("Q5 there must be questions", "options", OPTIONS.replace("- Q-", "- "), "no questions")
+D = ("--options", opts)
+q("Q6 a complete decision passes, whichever option it picks", "decision", DECISION, None, *D)
+q("Q7 it can't choose an option that isn't there", "decision", DECISION.replace("- O-2: only", "- O-7: only"), "O-7", *D)
+q("Q8 every option is chosen or not", "decision", DECISION.replace("- O-3: not needed", ""), "O-3", *D)
+q("Q9 no option is both", "decision", DECISION.replace("- O-3: not needed", "- O-3: no\n    - O-2: no"), "O-2", *D)
+q("Q10 every question is answered", "decision", DECISION.replace("- Q-2: Nobody.", "- Q-2:"), "Q-2", *D)
+q("Q11 success is described", "decision", DECISION.replace("A stranger can't list our links.", ""), "Success", *D)
+q("Q12 the brief's placeholders don't count as a decision", "decision", DECISION.replace("Nobody.", "<answer>"), "<answer>", *D)
+q("Q13 nor does choosing nothing", "decision", DECISION.replace("- O-2: only for new links", "").replace("- O-1: later", "- O-1: later\n    - O-2: no"), "Chosen", *D)
+R = ("--decision", write(tmp / "decision.md", DECISION))
+q("Q14 requirements that cite the decision pass", "requirements", REQS, None, *R)
+q("Q15 one that cites nothing is refused", "requirements", REQS.replace(" (Q-1)", ""), "SR-2", *R)
+q("Q16 one that rests on an option nobody chose is refused", "requirements", REQS.replace("(O-2)", "(O-2, O-1)"), "SR-1", *R)
+q("Q17 options not chosen are listed as out of scope", "requirements", REQS.replace("- O-1 and O-3.", "- O-1."), "O-3", *R)
+q("Q18 a requirement's continuation lines count", "requirements", REQS.replace("random. (O-2)", "random.\n      Hard to guess. (O-2)"), None, *R)
+code, out = helper("decision_check.py", "decision", tmp / "nope.md", *D)
+check("Q19 a missing file is bad input", code == 2, (code, out))
+
+# T. threats_kept.py: an updated threat model keeps the mitigations it had
+OLD = "- M-1: reject bad schemes.\n- M-2: reject user info.\n\n- **R-1: Phishing.** Unchecked.\n"
+old = write(tmp / "old.md", OLD)
+
+
+def t(label, text, want, *args):
+    code, out = helper("threats_kept.py", old, write(tmp / "new.md", text), *args)
+    check(label, code == (0 if want is None else 1) and (want is None or want in out), (code, out))
+
+
+t("T1 adding a mitigation passes", OLD + "- M-3: block listed domains.\n", None, "--min-new", "1")
+t("T2 dropping one is refused", OLD.replace("- M-2: reject user info.\n", "") + "- M-3: x\n", "M-2")
+t("T3 rewording one silently is refused", OLD.replace("bad schemes", "some schemes"), "M-1")
+t("T4 rewording one is fine if the document says so", OLD.replace("bad schemes", "some schemes")
+  + "\n## Changes in this version\n\n- M-1: ftp is allowed.\n", None)
+t("T5 the same id can't be used twice", OLD + "- M-2: something else.\n", "M-2 is defined 2 times")
+t("T6 nothing new is refused when something is expected", OLD, "at least 1", "--min-new", "1")
+
+# ---------------------------------------------------------------------------
+# U. The ambiguous workflow
+wf = ROOT / "workflows" / "urlshortener-ambiguous.yaml"
+stages, agents, guard = load_workflow_from_yaml(str(wf), Path(tempfile.mkdtemp()))
+eng = OrchestrationEngine(StateStore(":memory:"), stages, None, guard, workspace_dir=Path(tempfile.mkdtemp()),
+                          forge=object(), people=load_people(str(wf)), baseline=load_baseline(str(wf)))
+check("U1 a person makes the decision", eng.stages["decision"].executor == "human"
+      and eng.stages["decision"].dependencies == ["clarify"])
+check("U2 nothing but the analysis of the request runs before it", all(
+    "decision" in eng._ancestors(n) for n in eng.stages if n not in ("clarify", "decision")))
+check("U3 the contract and the threat model are updated in parallel, before the code",
+      "threat_model_update" not in eng._ancestors("contract_change")
+      and "contract_change" not in eng._ancestors("threat_model_update")
+      and {"contract_change", "threat_model_update"} <= set(eng.stages["implementation"].dependencies))
+check("U4 the request is one sentence", (ROOT / "workflows/requests/urlshortener-ambiguous.md").read_text().strip()
+      == "Make links safer.")
+check("U5 nothing in the workflow hints at an answer", not [w for w in ("blocklist", "block list", "phishing", "preview", "random", "guess", "password")
+      if w in wf.read_text().lower()])
+old_stages, _, _ = load_workflow_from_yaml(str(ROOT / "workflows/urlshortener-brownfield.yaml"), Path(tempfile.mkdtemp()))
+check("U6 its ids can't be mistaken for the last release's", "CR-" not in wf.read_text()
+      and r"\bR-\d" not in wf.read_text())
+
 print("ALL PASS" if not failures else f"{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)

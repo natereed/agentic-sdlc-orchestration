@@ -1,0 +1,476 @@
+# URL shortener 1.2, from a request that doesn't say what it wants
+# (docs/plans/ambiguous-urlshortener.md).
+#
+#   clarify -> decision (a person) -> change_request -> impact_analysis (approval)
+#     -> contract_change      \
+#     -> threat_model_update   -> implementation (PR) -> verification (PR) \
+#                                                     -> docs_update        -> release_readiness (approval)
+#
+# clarify sets out what the request could mean. A person then chooses, in writing, and
+# everything after that follows from the decision: each requirement names the part of
+# it that it comes from. If the decision changes, everything after it runs again.
+#
+# Nothing here says what the answer should be. Don't add hints: they'd steer clarify.
+#
+# Request: workflows/requests/urlshortener-ambiguous.md. The run workspace must be a
+# clone of the service's repository, with its tags.
+workflow:
+  name: urlshortener-ambiguous
+  version: "1.0"
+  # The released service this run changes. Agents and gates read these paths, as of
+  # this tag, from the read-only input "baseline".
+  baseline:
+    ref: brownfield-v1
+    paths: [service, openapi.yaml, docs, requirements.md, architecture.md, threat-model.md, changes/v1.1]
+  global_policies:
+    block_patterns:
+      - pattern: 'AKIA[0-9A-Z]{16}'
+        reason: "Hardcoded AWS access key detected"
+      - pattern: 'sk-[a-zA-Z0-9]{20,}'
+        reason: "Hardcoded API secret key detected"
+      - pattern: '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+        reason: "Private key in the output"
+      - pattern: 'gh[pousr]_[A-Za-z0-9]{30,}'
+        reason: "GitHub token in the output"
+      - pattern: 'rm\s+-rf\s+/'
+        reason: "Destructive filesystem command detected"
+  limits:
+    max_cost_usd: 35     # API-equivalent dollars for the whole run
+    stage_timeout: 45m   # each agent attempt: the code stages build and test as they go
+    check_timeout: 15m   # each gate command: Maven with Testcontainers
+  # One person plays every role in this run, so each gate needs one approver and
+  # keeps only the author separation (whoever committed to the output can't
+  # approve it). With more reviewers, set min_approvers: 2 on the release and
+  # separate_from: [author, implementation] on verification.
+  # People are matched by GitHub login (PR reviews) or by --approver for
+  # `cli.py approve`: pass --approver natereed, or add your email under emails.
+  people:
+    nate:
+      roles: [product-owner, architect, engineer, qa, release-manager]
+      github: natereed
+    codemonkey-bot:            # the app's bot: listed with no roles, so it can never approve
+      roles: []
+      github: "codemonkeynlfqarthvqqlyhs[bot]"
+  review:
+    forge: github
+    remote: origin
+    max_rounds: 3
+    github_app:
+      app_id: 6333631
+      # Outside any repository; ORCHESTRATOR_GITHUB_APP_KEY overrides this path.
+      private_key: ~/.config/sdlc-orchestrator/app.pem
+
+stages:
+  - id: clarify
+    artifact: changes/v1.2/options.md
+    baseline: true
+    max_retries: 2
+    agent:
+      role: "Product Discovery Lead"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        The request in request.md is ambiguous. Don't resolve it: a product owner will.
+        Give them what they need to choose. The released service is in the baseline
+        input: its code, requirements, architecture, threat model and release record.
+
+        - "## What the request doesn't say": who it's for, against what, how much, and
+          how anyone would know it worked.
+        - "## What exists today": what the service already does that bears on the
+          request, and the known risks and limitations it left open. Cite code and
+          documents as path:line, relative to the baseline folder: a gate checks that
+          every citation exists.
+        - "## Options": at least three really different readings of the request, each
+          under a heading "### O-1: ...". For each: who benefits; the problem, with
+          evidence from the baseline; the smallest version worth releasing; what it
+          changes for existing clients and links; cost and new dependencies; how it
+          could do harm or be misused; what it leaves unsolved; how to measure success.
+          Make each one a choice you could defend. Don't pad with weak ones.
+        - "## Comparison": a table of the options.
+        - "## Recommendation": the option (O-n) you would choose, why, and what would
+          change your mind.
+        - "## Questions": what only the product owner can answer, as "- Q-1: ...", with
+          the default you suggest. At most seven, each one that changes what is built.
+
+        Be brief: they should be able to decide in ten minutes. Design nothing in
+        detail.
+    exit_gate:
+      min_length: 3000
+      must_match:
+        - "^##\\s+What the request doesn't say"
+        - '^##\s+What exists today'
+        - '^##\s+Comparison'
+      must_not_match: ['\bTBD\b']
+      shell_check: >-
+        {python} {workflow_dir}/gates/decision_check.py options {artifact_full_path} --min 3 &&
+        {python} {workflow_dir}/gates/cited_refs.py {artifact_full_path} {inputs_dir}/baseline --min 5
+
+  # Not an approval: that could only accept the recommendation. The orchestrator opens an
+  # issue, checks each push to the stage's branch, and merges it when the PR is approved.
+  # No separate_from: the decision is one person's to make, so its author may approve it.
+  - id: decision
+    dependencies: [clarify]
+    artifact: changes/v1.2/decision.md
+    executor: human
+    assignees: [natereed]
+    approval:
+      roles: [product-owner]
+    brief: |
+      Read `changes/v1.2/options.md` and decide what to build. You can choose any option,
+      more than one, or part of one. You don't have to follow the recommendation.
+
+      Add `changes/v1.2/decision.md` to the branch below, in this form. Don't open a pull
+      request yourself: the orchestrator opens it, and then you can approve it.
+
+      ```markdown
+      # Decision
+
+      ## Chosen
+
+      - O-1: <why>, and which part of it
+
+      ## Not chosen
+
+      - O-2: <why>
+      - O-3: <why>
+
+      ## Answers
+
+      - Q-1: <answer>
+
+      ## Success
+
+      <success>: how we'll know that it worked.
+      ```
+
+      Every option goes under one of the first two headings, and every question needs an
+      answer.
+    exit_gate:
+      must_not_match: ['\bTBD\b']
+      shell_check: >-
+        {python} {workflow_dir}/gates/decision_check.py decision {artifact_full_path}
+        --options {inputs_dir}/clarify/changes/v1.2/options.md
+
+  # Ids start with SR and RK, not CR and R as in 1.1: the service's tests already name
+  # those, so repeated ids would look tested when they aren't.
+  - id: change_request
+    dependencies: [decision, clarify]
+    artifact: changes/v1.2/change-request.md
+    baseline: true
+    max_retries: 2
+    agent:
+      role: "Product Requirements Analyst"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Turn the product owner's decision (decision.md) into precise change requirements
+        for the existing service, in the baseline input. The decision settles what
+        request.md left open. options.md is background: where they differ, the decision
+        wins, and its recommendation doesn't count.
+
+        - Requirements as list items: "- SR-1: ...". One behaviour each, testable. End
+          each with what it follows from, in brackets: a chosen option or an answer,
+          such as (O-2) or (Q-1). A gate checks this. If you can't name one, leave the
+          requirement out. Say which existing requirement it changes or extends.
+        - Cover what happens to existing links and clients, and what an operator sees.
+        - "## Unchanged behaviour": what existing clients rely on that must stay.
+        - "## Assumptions": where the decision is silent.
+        - "## Success": the decision's measure, and which requirements achieve it.
+        - "## Out of scope": every option that wasn't chosen, by id, and anything the
+          decision excludes.
+        Describe behaviour, not the solution. Write no more requirements than the
+        decision needs. Never write TBD.
+    exit_gate:
+      min_length: 1500
+      must_match:
+        - '^##\s+Unchanged behaviour'
+        - '^##\s+Assumptions'
+        - '^##\s+Success'
+      must_not_match: ['\bTBD\b']
+      shell_check: >-
+        {python} {workflow_dir}/gates/decision_check.py requirements {artifact_full_path}
+        --decision {inputs_dir}/decision/changes/v1.2/decision.md --id SR
+
+  - id: impact_analysis
+    dependencies: [change_request, decision]
+    artifact: changes/v1.2/impact-analysis.md
+    baseline: true
+    requires_hitl: true
+    approval:
+      roles: [architect]
+      separate_from: [author]
+    max_retries: 2
+    agent:
+      role: "Principal Engineer"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Analyse what the change requirements mean for the existing code, in the baseline
+        input. Read the code; don't rely on the architecture document where they differ.
+        Cite code as path:line, relative to the baseline folder: a gate checks that every
+        citation exists.
+
+        - "## Impacted components": each module, API operation, table, index and setting
+          affected, by which requirement, with citations; and what looks related but
+          isn't affected.
+        - "## Data flows": the ones that change, before and after.
+        - "## Compatibility": existing clients, existing rows, and versions 1.1 and 1.2
+          running side by side during a deployment, in every order of requests that
+          could matter.
+        - "## Design": the simplest approach that meets the requirements, the
+          alternatives and why not. Say what it costs a redirect.
+        - "## Risks": "- RK-1: ..." each with a mitigation a test can check. Include how
+          the change itself could be misused or fail.
+        - "## Accepted gaps": anything the design knowingly leaves wrong, with the
+          sequence of events that shows it. Write "None" if there are none. The approver
+          reads this first, so don't put gaps anywhere else.
+        - "## Rollback": back to 1.1, migrations included.
+        - "## Task breakdown": "- T-1: ..." in build order with dependencies, grouped by
+          stage: contract, threat model, implementation, verification, docs.
+        Refer to requirements by id (SR-n).
+    exit_gate:
+      min_length: 4000
+      must_match:
+        - '^##\s+Impacted components'
+        - '^##\s+Data flows'
+        - '^##\s+Compatibility'
+        - '^##\s+Design'
+        - '^##\s+Risks'
+        - '^\W*RK-1\b'
+        - '^##\s+Accepted gaps'
+        - '^##\s+Rollback'
+        - '^##\s+Task breakdown'
+        - '^\W*T-1\b'
+        - '\bSR-1\b'
+      shell_check: >-
+        {python} {workflow_dir}/gates/cited_refs.py {artifact_full_path} {inputs_dir}/baseline --min 10
+
+  # The contract and the threat model are updated in parallel, and both come before the code.
+  - id: contract_change
+    dependencies: [change_request, impact_analysis]
+    artifact: openapi.yaml
+    baseline: true
+    max_retries: 2
+    agent:
+      role: "API Designer"
+      allowed_tools: ["Read"]
+      prompt_template: |
+        Update the service's OpenAPI contract (openapi.yaml in the baseline input) for
+        the change requirements and the approved impact analysis. Reply with the whole
+        updated document. Change only what they need, keep everything else as it is, and
+        set info.version to 1.2.0. The change must be backward compatible: a gate
+        compares the two versions.
+    exit_gate:
+      must_match: ['^openapi:\s*["\'']?3\.1', '^\s+version:\s*["\'']?1\.2\.0']
+      shell_check: >-
+        {python} {workflow_dir}/gates/openapi_compat.py {inputs_dir}/baseline/openapi.yaml {artifact_full_path} &&
+        {python} {workflow_dir}/gates/openapi_coverage.py
+        {workflow_dir}/contracts/urlshortener-operations.yaml {artifact_full_path}
+
+  - id: threat_model_update
+    dependencies: [change_request, impact_analysis]
+    artifact: threat-model.md
+    baseline: true
+    max_retries: 2
+    agent:
+      role: "Application Security Engineer"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Update the released threat model (threat-model.md in the baseline input) for
+        version 1.2: the change requirements, with the approved impact analysis. It was
+        last updated for 1.0, so also cover what 1.1 added (changes/v1.1 in the
+        baseline). Reply with the whole updated document.
+
+        - Keep every existing mitigation (M-n) with its id and its text: tests refer to
+          them. If one no longer holds as written, change it and explain it under
+          "## Changes in this version", by id.
+        - Number new threats and mitigations on from the last ones. Write each new
+          mitigation as "- M-n: ..." on what the service does, so that a test can check
+          it. Ask for nothing beyond the requirements and the impact analysis: record
+          what they leave open as a residual risk.
+        - Consider how the change itself could be abused, and who may use it.
+        - Update the residual risks that the change closes, reduces or adds.
+        - "## Changes in this version": what is new, changed or closed, by id.
+    exit_gate:
+      min_length: 10000
+      must_match: ['^##\s+Changes in this version', '^##\s+Residual risks']
+      shell_check: >-
+        {python} {workflow_dir}/gates/threats_kept.py {inputs_dir}/baseline/threat-model.md {artifact_full_path} --min-new 1
+
+  - id: implementation
+    dependencies: [contract_change, threat_model_update, change_request, impact_analysis]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    baseline: true
+    review: pr
+    approval:
+      roles: [engineer]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node implementation`"
+        timeout: 1m
+    max_retries: 2
+    max_cost_usd: 12
+    fallback:
+      max_retries: 1
+      agent:
+        model: opus
+        role: "Staff Software Engineer"
+    agent:
+      role: "Senior Java Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the released service, version 1.1. Build the change
+        requirements (SR-n), following the impact analysis's implementation tasks, the
+        updated contract and the new mitigations in the threat model. Build nothing that
+        no requirement asks for.
+
+        - A redirect never waits for a write, and stays within its latency targets.
+        - Schema changes are new Flyway migrations, safe on existing data and while 1.1
+          is still running; never edit an existing one.
+        - Links and clients that the change doesn't concern behave as before. Existing
+          tests stay as they are unless a requirement changes what they assert; say
+          which, and why, in your summary.
+        - Bring the service in line with the whole updated contract: its own copy, the
+          API annotations, and version 1.2.0 everywhere a version appears.
+        - Control time in tests with the injected clock; don't sleep.
+
+        Add unit tests and Testcontainers integration tests. Keep OpenApiExportTest
+        writing target/openapi.json. Run `mvn -q -B verify` yourself and fix failures
+        before you finish; the gate runs it again.
+    exit_gate:
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/baseline/service .
+        --allow '*' --freeze 'src/main/resources/db/migration/*' --freeze 'src/main/java/db/migration/*' &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/openapi_coverage.py {inputs_dir}/contract_change/openapi.yaml target/openapi.json
+
+  # verification and docs_update run in parallel once the implementation is merged.
+  - id: verification
+    dependencies: [implementation, change_request, impact_analysis, contract_change, threat_model_update, decision]
+    artifact_dir: service
+    include: ["**/*", "!target/**", "!**/.DS_Store"]
+    extends: implementation
+    baseline: true
+    review: pr
+    approval:
+      roles: [qa]
+      separate_from: [author]
+    requires:
+      - check: "docker info"
+        message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node verification`"
+        timeout: 1m
+    max_retries: 2
+    timeout: 90m          # each load test takes minutes and runs three times
+    max_cost_usd: 10
+    agent:
+      role: "QA & Verification Engineer"
+      allowed_tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the changed service. Verify it; don't change it. You
+        may only add or change files under src/test/, and rewrite verification-report.md
+        (it describes 1.1): the gate fails if anything else changes.
+
+        - Every change requirement (SR-n), every risk's mitigation (RK-n) and every
+          mitigation in the threat model (M-n) must be named by at least one test, in its
+          display name or a comment next to it. Add the tests that are missing, and
+          extend TraceabilityTest to the new ids.
+        - Test upgrading a database that version 1.1 filled, and 1.1 and 1.2 running side
+          by side on one database, with requests in every order that could matter. The
+          released code is in the baseline input.
+        - Try to get around the change as an attacker or a careless user would.
+        - Load tests (the Maven profile "load", which the ordinary build leaves out): run
+          each one three times. Run nothing else meanwhile, and start no other command
+          until it ends. Report every run, not only the last or the best, in a table with
+          the columns Run 1, Run 2 and Run 3, against the target. If any run misses its
+          target, say so in the report's first paragraph, with the cause if you know it.
+          If the redirect path changed, measure 1.1 the same way for comparison,
+          including the first two seconds after a start.
+        - If you find a defect in the service, reply with STAGE-BLOCKED: followed by the
+          defect, where it is (file:line) and how to reproduce it. Never disable a test,
+          or use assumptions or empty tests, to make the suite pass.
+        - Run the service with `docker compose up --build` and send it the README's
+          example requests, and the ones that show the decision's measure of success.
+          Then remove its containers and volumes (`docker compose down -v`): the gate
+          starts it again on the same port.
+        - verification-report.md: what you tested, how each SR, RK and new M maps to
+          tests, "## Load tests", "## Docker Compose" with what you saw, "## Success
+          measure" with whether the decision's measure is met and the evidence, and the
+          results of `mvn -q -B verify`.
+    exit_gate:
+      required_files: [verification-report.md]
+      must_match:
+        - '^##\s+Load tests'
+        - '\|\s*Run 1\b.*\|\s*Run 2\b.*\|\s*Run 3\b'
+        - '^##\s+Docker Compose'
+        - '^##\s+Success measure'
+      shell_check: >-
+        {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/implementation .
+        --allow 'src/test/*' --allow verification-report.md &&
+        ! grep -rnE '^\s*@Disabled\b' src/test &&
+        {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/compose_up.py --url http://localhost:8080/actuator/health/readiness &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/change_request/changes/v1.2/change-request.md
+        --pattern '\bSR-\d+' --in . --glob 'src/test/**/*.java' --what 'change requirements' &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/impact_analysis/changes/v1.2/impact-analysis.md
+        --pattern '\bRK-\d+' --in . --glob 'src/test/**/*.java' --what 'risk mitigations' &&
+        {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/threat_model_update/threat-model.md
+        --pattern '\bM-\d+' --in . --glob 'src/test/**/*.java' --what 'threat mitigations'
+
+  - id: docs_update
+    dependencies: [implementation, contract_change, impact_analysis, change_request]
+    artifact_dir: docs
+    include: ["**/*.md"]
+    max_retries: 2
+    agent:
+      role: "Technical Writer"
+      allowed_tools: ["Read", "Write", "Edit", "Glob", "Grep"]
+      prompt_template: |
+        Your working folder holds the released service's documentation. Update it for
+        version 1.2 from the code and the contract; change only what is out of date.
+
+        - README.md: what the change means for API users, with example requests and
+          responses; any new configuration. One known mistake to correct: compose.yaml is
+          in the service/ folder, not in the repository's root.
+        - operations.md: how an operator uses and monitors the change, what to do when it
+          goes wrong, upgrading from 1.1 and rolling back.
+        - CHANGELOG.md: add version 1.2, with what users will notice, and what it
+          deliberately doesn't protect against. No stage edits requirements.md and
+          architecture.md, so also list each statement in them that 1.2 replaces.
+        Describe what the code does, not what it was meant to do: check the code. Don't
+        say what has or hasn't been tested or measured: verification runs alongside this
+        stage and reports that.
+    exit_gate:
+      required_files: [README.md, operations.md, CHANGELOG.md]
+      must_match: ['^##\s+.*\b1\.2\b', '^##\s+.*(Upgrad|Rolling back|Rollback)']
+
+  - id: release_readiness
+    dependencies: [verification, docs_update, decision, change_request, impact_analysis, threat_model_update]
+    artifact: changes/v1.2/release.json
+    requires_hitl: true
+    approval:
+      roles: [release-manager]
+      separate_from: [author]
+    max_retries: 1
+    entry_gate:
+      verification:
+        required_files: [verification-report.md]
+    agent:
+      role: "Release Governance Lead"
+      allowed_tools: ["Read", "Glob", "Grep"]
+      prompt_template: |
+        Decide whether version 1.2 is ready to release, from the verification report, the
+        service, the documentation, the threat model and the product owner's decision.
+        Reply with a JSON object:
+        {"ready": true|false, "success_measure": {"measure": ..., "met": true|false,
+        "evidence": ...}, "checklist": [{"item": ..., "status": "pass"|"fail",
+        "evidence": ...}], "risks": [...], "rollback": "...", "known_limitations": [...]}.
+        The checklist covers at least: what was built is what was decided, and nothing
+        that wasn't chosen was added; build and tests; backward compatibility; migrations
+        and upgrade; requirement, risk and mitigation traceability; every load-test run;
+        the threat model; documentation. known_limitations includes the impact analysis's
+        accepted gaps. Set ready to false if any item fails or the measure isn't met, and
+        say why.
+    exit_gate:
+      must_match: ['"checklist"', '"success_measure"', '"rollback"', '"known_limitations"']
+      json_fields:
+        ready: true
+        success_measure.met: true

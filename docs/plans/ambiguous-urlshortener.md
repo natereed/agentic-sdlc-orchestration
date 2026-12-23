@@ -1,6 +1,7 @@
 # Plan: an ambiguous request, "Make links safer"
 
-Status: draft for review; nothing built or run. Covers the ambiguous scenario. It
+Status: approved, with the recommendations in section 7. The workflow and the changes in
+section 4 are built and tested; not yet run live. Covers the ambiguous scenario. It
 starts from the brownfield release, tag `brownfield-v1` (version 1.1).
 
 ## 1. Goal
@@ -58,7 +59,7 @@ flowchart LR
 |---|---|---|
 | clarify | `options.md`: at least three readings, each with who is protected, what exists today, the smallest useful version, cost, side effects and how to measure success; a recommendation; questions for the owner | The sections and at least three options (`O-n`) are present; its code citations exist |
 | **decision** | `decision.md`: the chosen option, what is excluded, answers to the questions, how success is judged | Names an `O-n` that exists in `options.md`; every question is answered; no `TBD` |
-| change_request | Requirements (`CR-n`) | Each one cites the decision; what was excluded is listed as out of scope |
+| change_request | Requirements (`SR-n`) | Each one cites the decision; what was excluded is listed as out of scope |
 | impact_analysis | As in brownfield, without the bug's root cause | As in brownfield |
 | contract_change | `openapi.yaml` | Existing clients still work |
 | threat_model_update | `threat-model.md` | Existing mitigations are kept; new ones are numbered |
@@ -72,7 +73,7 @@ another option, narrow it or answer the questions. The orchestrator opens an iss
 with the brief, checks the written decision, and merges it through a pull request. If the
 decision changes later, everything after it runs again.
 
-## 4. Changes needed first
+## 4. Changes needed first (done)
 
 1. **The workflow, its request and a gate** for the decision (`decision_check.py`).
 2. **Recognize a person's GitHub no-reply address.** In the brownfield run, a commit
@@ -86,6 +87,17 @@ decision changes later, everything after it runs again.
 5. **Tests:** the new gate and change 2, written first; the workflow loads; and a
    simulated run on the local forge in which the person picks an option the agent didn't
    recommend, then changes the decision later.
+
+Found while building these:
+
+- **A person's stage couldn't check its work against its inputs.** The gate's copies of the
+  inputs were only made for agents' stages, so a valid decision would have been
+  refused. Fixed in the engine; the rehearsal in `tests/check_ambiguous.py` found it.
+- **Repeated ids would have looked tested.** The service's tests already name `CR-1` and
+  `R-1` from version 1.1, so this workflow numbers its requirements `SR-n` and its risks
+  `RK-n`.
+- **Accepted gaps get their own heading** in the impact analysis. In the brownfield run one
+  was easy to miss, and it turned out to be a defect.
 
 Not included: an intake step that chooses the workflow from the request. It's useful,
 but it's a separate feature, and this scenario doesn't depend on it.
