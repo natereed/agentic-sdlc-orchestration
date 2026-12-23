@@ -1791,8 +1791,9 @@ class OrchestrationEngine:
             for person in approved:
                 self.store.add_approval(run_id, nid, status.head_sha, person, person, "pr")
         self.forge.sync_base(self.repo.current_branch())
-        # Reviewers' commits on the branch are now on the base branch: credit them.
-        for commit in self.repo.external_commits(rec.checkpoint_ref, [spec.artifact_ref]):
+        # Reviewers' commits on the branch are now on the base branch: credit them. A stage
+        # with no accepted output yet counts from where its PR started, not all history.
+        for commit in self.repo.external_commits(rec.checkpoint_ref or pr.base_sha, [spec.artifact_ref]):
             self._record_external_change(run_id, spec, commit)
         if approved is None:
             approved = self._approvers(status)

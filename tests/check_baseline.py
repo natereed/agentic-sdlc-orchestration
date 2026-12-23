@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cli import describe_upstream
 from orchestrator.engine import OrchestrationEngine
-from orchestrator.forge import LocalForge
+from orchestrator.forge import APPROVED, LocalForge
 from orchestrator.gitrepo import RunRepo
 from orchestrator.loader import load_baseline, load_people, load_workflow_from_yaml
 from orchestrator.state import NodeStatus, StateStore
@@ -216,6 +216,36 @@ store.conn.execute("DELETE FROM audit_events WHERE run_id = 'r' AND seq >= ?", (
 store.conn.commit()
 res = store.verify_audit("r", eng.repo.audit_anchors("r"))
 check("E5 removing this run's events is still caught", any("no longer in the log" in p for p in res["problems"]), res)
+
+# ---------------------------------------------------------------------------
+# Stages delivered as PRs: a merge credits only the commits made on that PR.
+tmp = Path(tempfile.mkdtemp())
+ws = tmp / "ws"
+existing_repo(ws)
+(ws / "request.md").write_text("change it\n")
+store, ex, eng = engine(ws, tmp)
+for nid in ("fix", "feature"):
+    eng.stages[nid].review = "pr"
+run(eng, by="dana@example.com")
+eng.approve_node("r", "impact", "rae@example.com")
+run(eng)
+fix_pr = store.get_stage_pr("r", "fix")
+wt = tmp / "wt"
+git(ws, "worktree", "add", "-q", str(wt), fix_pr.branch)
+(wt / "svc" / "C.java").write_text("class C {}\n")
+git(wt, "add", "-A")
+git(wt, "commit", "-qm", "Review fixup")
+fixup = git(wt, "rev-parse", "HEAD")
+git(ws, "worktree", "remove", str(wt))
+eng.forge.submit_review(fix_pr.number, "rae@example.com", APPROVED, "")
+run(eng)
+feature_pr = store.get_stage_pr("r", "feature")
+eng.forge.submit_review(feature_pr.number, "rae@example.com", APPROVED, "")
+state = run(eng)
+found = [(r["node_id"], json.loads(r["metadata"])["sha"]) for r in store.audit_rows("r") if r["event_type"] == "EXTERNAL_CHANGE"]
+check("P1 both PRs merge", state == "COMPLETED", state)
+check("P2 the first merge doesn't report the existing code's history", all(sha == fixup for _, sha in found), found)
+check("P3 a reviewer's commit is credited once, to the PR it was made on", found == [("fix", fixup)], found)
 
 # ---------------------------------------------------------------------------
 # A tag behind HEAD, and starting points that can't be used
