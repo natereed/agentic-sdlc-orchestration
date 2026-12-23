@@ -318,6 +318,7 @@ stages:
         message: "Docker isn't running (the gate's Testcontainers tests need it): start Docker, then `cli.py rerun --node verification`"
         timeout: 1m
     max_retries: 2
+    timeout: 75m          # the load tests take minutes each and are repeated
     max_cost_usd: 8
     agent:
       role: "QA & Verification Engineer"
@@ -380,7 +381,9 @@ stages:
           what users will notice. No stage edits the released requirements.md and
           architecture.md, so also list each statement in them that 1.1 replaces, by its
           id or section, with what holds now.
-        Describe what the code does, not what it was meant to do: check the code.
+        Describe what the code does, not what it was meant to do: check the code. Don't
+        say what has or hasn't been tested or measured: verification runs alongside this
+        stage and reports that.
     exit_gate:
       required_files: [README.md, operations.md, CHANGELOG.md]
       must_match: ['idleExpiryDays', '^##\s+.*(Upgrad|Rolling back|Rollback)']
