@@ -1,7 +1,7 @@
 # Plan: brownfield URL shortener, version 1.1
 
-Status: tooling and workflow ready; not yet run (it starts from the greenfield
-release, tag `greenfield-v1`). Covers the brownfield scenario: a bug fix, a refactor
+Status: done. Run `brownfield-001` completed on 2026-12-23, starting from the greenfield
+release (tag `greenfield-v1`); see [the write-up](../scenarios/brownfield.md). Covers the brownfield scenario: a bug fix, a refactor
 and an enhancement to a system in use, plus test and documentation improvements.
 
 ## 1. What changes, and why these

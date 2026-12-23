@@ -1,6 +1,6 @@
 # Plan: greenfield URL shortener, built by the orchestrator
 
-Status: ready to run; not yet run (see section 11, "Status and handoff"). Covers the greenfield scenario of the assignment
+Status: done. Run `greenfield-001` completed on 2026-12-22; see [the write-up](../scenarios/greenfield.md). Section 11 is the handoff from before the run. Covers the greenfield scenario of the assignment
 (section 5, "Three scenarios"). The brownfield and ambiguous scenarios build on
 its output and get their own plans.
 

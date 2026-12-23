@@ -721,6 +721,8 @@ The greenfield and brownfield workflows are two passes through one product's lif
 
 In a team's real use there would be a workflow for each type of change: a new service, a feature, a bug fix, an urgent fix. An intake step would pick one from the request, for a person to confirm. The brownfield workflow bundles a fix, a refactor and a feature into one release to show all three.
 
+Both have been run live. What happened, including what failed, is written up for the [greenfield](docs/scenarios/greenfield.md) and [brownfield](docs/scenarios/brownfield.md) runs.
+
 ## CLI reference
 
 | Command | What it does |
