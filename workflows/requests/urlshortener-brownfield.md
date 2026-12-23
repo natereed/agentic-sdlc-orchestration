@@ -52,6 +52,10 @@ expire if it isn't used.
 - Run the load tests that the ordinary build leaves out, and report the measured
   redirect latency against its target, before and after item 3 where possible.
 - Update the README, the operations guide and the API contract to match.
+- The contract contradicts itself about paths with an encoded slash, such as
+  `/a%2Fb`: a value that can't be a code "gets 404, not 400", but an invalid request
+  gets 400. The service answers 400, to block path tricks. Keep that behaviour, and
+  say so in the contract and the README.
 
 ## Constraints
 

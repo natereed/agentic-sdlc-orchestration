@@ -674,6 +674,7 @@ Placeholders in `shell_check`:
 |---|---|
 | `openapi_coverage.py CONTRACT GENERATED [--only RE] [--exclude RE] [--strict]` | Every operation in the agreed contract is in the spec the service generates. Path parameter names may differ; `--only`/`--exclude` check part of the API; `--strict` also fails on operations the contract lacks |
 | `trace_ids.py --ids FILE --pattern RE --in DIR [--glob G ...]` | Every id in FILE (e.g. `FR-\d+` in requirements, `M-\d+` in a threat model) is referenced in some file under DIR, such as the tests. `FR-1` isn't found inside `FR-10` |
+| `compose_up.py --url URL` | Starts the folder's compose file under its own project name, waits for the URL to answer 200, then removes what it started |
 | `quiet.py [--tail N] -- CMD ...` | Runs CMD (e.g. `mvn -q -B verify`); on failure prints only its last N lines (default 80), so the retry feedback stays readable |
 | `unchanged_outside.py BASE WORK --allow G [--allow G ...]` | The stage changed only files matching the `--allow` globs, compared with BASE (e.g. a testing stage may add tests but not change the code under test) |
 
@@ -706,6 +707,19 @@ exit_gate:
 - Commits up to the baseline are history: they aren't reported as developers' changes (#12), and their authors aren't authors of this run's output for `separate_from` (#16).
 
 ---
+
+### One lifecycle, a path for each type of change
+
+The greenfield and brownfield workflows are two passes through one product's lifecycle, not two systems. They run on the same engine, with the same approval rules, audit log, PR reviews and gate helpers, and the brownfield run starts from the greenfield run's tagged release. They're separate files because each type of change has to prove something different, and because a workflow has no conditional stages: every stage runs.
+
+| | New build (`urlshortener.yaml`) | Change to a live system (`urlshortener-brownfield.yaml`) |
+|---|---|---|
+| Starts from | A request | A request and the released code (`baseline`) |
+| Early step that matters most | Architecture | Impact analysis |
+| Main risk | Building the wrong thing | Breaking what already works |
+| Gates prove | Every requirement and mitigation is tested | The bug existed and is fixed, existing clients still work, released migrations are untouched |
+
+In a team's real use there would be a workflow for each type of change: a new service, a feature, a bug fix, an urgent fix. An intake step would pick one from the request, for a person to confirm. The brownfield workflow bundles a fix, a refactor and a feature into one release to show all three.
 
 ## CLI reference
 
@@ -842,6 +856,7 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 - **Prompt and simulator limits.** Upstream file lists are capped at 200 paths per dependency in the prompt. The simulator only knows the stage IDs in `sdlc.yaml` (`demo-people` adds a blocking tester).
 
 ---
+- **Workflows can't share settings.** `people`, `global_policies` and `review` are copied into each workflow file, so a change to one has to be made in all of them.
 
 ## Code map
 
@@ -861,5 +876,5 @@ For a rough sense of cost: one full live pass of `sdlc.yaml` for the webhook req
 | `workflows/sdlc-threat-model.yaml` | The same pipeline with a threat model written by a person |
 | `workflows/urlshortener.yaml` | The greenfield URL shortener: Spring Boot and Postgres, built in three `extends` steps, on GitHub as the app's bot. Request in `workflows/requests/urlshortener-greenfield.md`; the operations its contract must have in `workflows/contracts/` |
 | `workflows/urlshortener-brownfield.yaml` | Version 1.1 of the URL shortener, starting from the released one: impact analysis, then a bug fix, a refactor and an enhancement as separate PRs. Request in `workflows/requests/urlshortener-brownfield.md`, plan in `docs/plans/brownfield-urlshortener.md` |
-| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage and backward compatibility, id tracing, code citations that resolve, regression tests that fail without the fix, changes outside allowed files, quiet build output |
+| `workflows/gates/` | Exit-gate helpers: OpenAPI contract coverage and backward compatibility, id tracing, code citations that resolve, regression tests that fail without the fix, a compose file that starts, changes outside allowed files, quiet build output |
 | `docs/design/developer-prs.md` | Design note: developer PRs in the workflow (cases 1, 2 and 3) |

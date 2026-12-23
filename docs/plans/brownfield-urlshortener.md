@@ -50,7 +50,7 @@ flowchart LR
 | bugfix | The regression tests fail on the released code, on an assertion, and pass with the fix; released migrations are unedited; the API is unchanged |
 | refactor | Only main code changed; no existing test was edited; the build passes |
 | enhancement | The service publishes the new contract; earlier migrations are unedited |
-| verification | Only tests were added; every `CR-n` and `R-n` is named by a test; load-test results are reported |
+| verification | Only tests were added; every `CR-n` and `R-n` is named by a test; load-test results are reported; `docker compose up` starts a service that reports ready |
 
 The regression test is part of the bugfix stage rather than a stage of its own:
 merging failing tests first would leave the main branch broken between two PRs.
@@ -64,6 +64,9 @@ merging failing tests first would leave the main branch broken between two PRs.
   `--allow-added` / `--freeze` for `unchanged_outside.py`.
 - Found by the live greenfield run: gates and agents got relative paths that didn't
   resolve inside a stage's folder. The engine now uses absolute paths.
+- Also from that run: its release review refused the release because nothing showed
+  that `docker compose up` works, so verification now runs it, and its gate does too
+  (`compose_up.py`).
 
 ## 4. Running it
 

@@ -445,6 +445,73 @@ check("W1 gates and agents find their files with a relative workspace path", sta
       (state, [store.get_node("r", n).last_error for n in "ab"]))
 
 # ---------------------------------------------------------------------------
+# D. compose_up.py, with a fake docker that serves the URL while it's "up"
+import os
+import socket
+fake = Path(tempfile.mkdtemp())
+write(fake / "server.py", """
+    import http.server, sys
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(int(sys.argv[2])); self.end_headers()
+        def log_message(self, *a): pass
+    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+""")
+write(fake / "docker", f"""\
+    #!/bin/sh
+    echo "$@" >> "{fake}/calls"
+    case "$4" in
+      up) [ "$MODE" = broken ] && echo "no such base image" && exit 17
+          "{sys.executable}" "{fake}/server.py" "$PORT" "$ANSWER" > /dev/null 2>&1 &
+          echo $! > "{fake}/pid" ;;
+      logs) echo "log line from the service" ;;
+      down) [ -f "{fake}/pid" ] && kill "$(cat "{fake}/pid")"; rm -f "{fake}/pid" ;;
+    esac
+    exit 0
+""").chmod(0o755)
+
+
+def compose_up(mode="ok", answer="200", timeout=20, path=f"{fake}:{os.environ['PATH']}", port=None):
+    (fake / "calls").write_text("")
+    if port is None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+    proc = subprocess.run([sys.executable, str(GATES / "compose_up.py"), "--url", f"http://127.0.0.1:{port}/ready",
+                           "--timeout", str(timeout)], capture_output=True, text=True,
+                          env={**os.environ, "PATH": path, "MODE": mode, "PORT": str(port), "ANSWER": answer})
+    return proc.returncode, proc.stdout + proc.stderr, (fake / "calls").read_text().splitlines()
+
+
+code, out, calls = compose_up()
+check("D1 passes once the service answers 200", code == 0 and "answered 200" in out, out)
+projects = {c.split()[2] for c in calls}
+check("D1 removes what it started, under its own project name", calls[-1].endswith("down -v --rmi local")
+      and len(projects) == 1 and projects.pop().startswith("sdlc-gate-"), calls)
+code, out, calls = compose_up(mode="broken")
+check("D2 a failed start fails with docker's output, and is cleaned up", code == 1 and "no such base image" in out
+      and "status 17" in out and " down " in calls[-1] + " ", (out, calls))
+code, out, calls = compose_up(answer="503", timeout=2)
+check("D3 a service that never gets ready fails with its log, and is cleaned up", code == 1 and "last answer: 503" in out
+      and "log line from the service" in out and " down " in calls[-1] + " ", (out, calls))
+with socket.create_server(("127.0.0.1", 0)) as free:
+    port = free.getsockname()[1]
+srv = subprocess.Popen([sys.executable, str(fake / "server.py"), str(port), "404"])
+import time
+for _ in range(100):
+    with socket.socket() as s:
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            break
+    time.sleep(0.05)
+code, out, calls = compose_up(port=port)
+srv.kill()
+srv.wait()
+check("D4 refuses when something else already answers, without starting anything", code == 1
+      and "already answers" in out and calls == [], (out, calls))
+code, out, _ = compose_up(path="/nonexistent")
+check("D5 no docker: says so", code == 127 and "docker: command not found" in out, out)
+
+# ---------------------------------------------------------------------------
 # F. The brownfield workflow loads, with the shape its plan describes
 from orchestrator.loader import load_baseline, load_people
 wf = ROOT / "workflows" / "urlshortener-brownfield.yaml"

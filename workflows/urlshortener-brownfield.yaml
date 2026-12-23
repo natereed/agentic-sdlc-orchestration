@@ -335,17 +335,22 @@ stages:
         - Never use @Disabled, assumptions or empty tests to make the suite pass. If you
           find a defect in the service, reply with STAGE-BLOCKED: followed by the
           defect, where it is (file:line) and how to reproduce it.
+        - Run the service with `docker compose up --build` and send it the README's
+          example requests. Stop it right after some clicks and check that they were
+          stored. Then remove its containers and volumes (`docker compose down -v`):
+          the gate starts it again on the same port.
         - verification-report.md: what you tested, how each CR and R maps to tests, the
-          load-test results under "## Load tests", and the results of
-          `mvn -q -B verify`.
+          load-test results under "## Load tests", what you saw from the running
+          containers under "## Docker Compose", and the results of `mvn -q -B verify`.
     exit_gate:
       required_files: [verification-report.md]
-      must_match: ['^##\s+Load tests']
+      must_match: ['^##\s+Load tests', '^##\s+Docker Compose']
       must_not_match: ['@Disabled\b']
       shell_check: >-
         {python} {workflow_dir}/gates/unchanged_outside.py {inputs_dir}/enhancement .
         --allow 'src/test/*' --allow verification-report.md &&
         {python} {workflow_dir}/gates/quiet.py -- mvn -q -B verify &&
+        {python} {workflow_dir}/gates/compose_up.py --url http://localhost:8080/actuator/health/readiness &&
         {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/change_request/changes/v1.1/change-request.md
         --pattern 'CR-\d+' --in . --glob 'src/test/**/*.java' --what 'change requirements' &&
         {python} {workflow_dir}/gates/trace_ids.py --ids {inputs_dir}/impact_analysis/changes/v1.1/impact-analysis.md
